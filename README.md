@@ -6,32 +6,11 @@ The current workflow is [docs/SOFTWARE-FACTORY.md](docs/SOFTWARE-FACTORY.md).
 
 ## Install
 
-For Wander machines, the local provisioning installer now ships in this repository:
-
-```bash
-gh api -H "Accept: application/vnd.github.raw" repos/wandercom/chiron/contents/install.sh | bash
-```
-
-It downloads a checksummed `factory-setup` release binary, or builds the Go installer
-from this repository when no matching release asset exists. The source fallback
-requires Go. It provisions the pinned Factory checkout from `wandercom/chiron` and
-writes machine-specific agent commands. Run `factory-setup --dry-run` to inspect its
-plan, or build locally with `go build ./cmd/factory-setup`. The Go installer lives in
-`cmd/factory-setup` and `internal/setup`; the Python runtime and its `make install`
-workflow remain available below.
-
-For an existing checkout from the old repository, update its origin before
-running the provisioning installer:
-
-```bash
-git -C ~/Code/factory remote set-url origin https://github.com/wandercom/chiron.git
-```
-
 Needs git, Python 3.12+, tmux and the selected agent CLIs. Claude Code is needed only for its slash commands.
 
 ```bash
-git clone https://github.com/wandercom/chiron.git ~/Code/factory
-cd ~/Code/factory
+git clone https://github.com/jmcentire/chiron.git ~/Code/chiron
+cd ~/Code/chiron
 make install
 ```
 
@@ -160,12 +139,8 @@ After `factory run`, use the printed `factory attach RUN --runs PATH` command.
 It carries the absolute tmux client selected at start and uses the recorded private
 socket. When calling `factory attach` yourself, set `FACTORY_TMUX` to select the
 same client and use `--runs` or `FACTORY_RUNS_DIR` to locate the run.
-Standalone `run-checkout.sh clean` uses the selected client and keeps work when
-liveness cannot be established, including older records without a retained socket
-directory or client errors. New runs record their socket directory when created.
-Cleanup and archival use that recorded socket even when the caller changes
-`TMUX_TMPDIR`.
-`list` reports those runs as kept. A confirmed absent run/session may be cleaned.
+Cleanup and archival use the recorded socket directory even when the caller changes
+`TMUX_TMPDIR`. Unconfirmed liveness is not treated as an inactive run.
 `FACTORY_PYTHON` already selects the Factory-capable Python interpreter.
 
 `FACTORY_LANE_ENV_PATH` selects the command search path for

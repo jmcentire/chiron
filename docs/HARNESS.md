@@ -110,12 +110,6 @@ started through the operator's launcher on a terminal the lane wrapper owns
   operator's login shell defines it, otherwise the `claude` executable. A shell function is
   run by the login shell (`$SHELL -l -c`), which sources the operator's profile itself. The
   API-billing variables are unset immediately before the launcher runs; none is ever set.
-- **Certificates (opt-in).** Seats and lanes start from a rebuilt environment that drops
-  certificate settings. With `FACTORY_PASS_CA_CERTS=1` exported before the run starts,
-  `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
-  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`, when set, reach every seat, lane and resume.
-  Use it when a seat fails with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`. Without the switch,
-  nothing changes.
 - **What is added.** `--name=<run>-<slot>`, `--session-id <uuid>` (or `--resume <uuid>` to
   continue), `--settings <file>` carrying four observation hooks beside the operator's own,
   the assigned `--model`/`--effort` if any, the lane's Kindex by `--mcp-config`, and the
@@ -1118,14 +1112,12 @@ replacement objects, smudge filters or network downloads. Use `--require-lfs` wh
 need hydrated assets and `--lfs-objects PATH` for an explicit local object store. Retained
 results state whether pointers remained, what ran, and its exit status.
 
-Node repositories: when every Node lockfile in the candidate (`pnpm-lock.yaml`,
-`package-lock.json`, `yarn.lock`, `bun.lock`, ...) is byte-identical to the `--repo`
-checkout's, that checkout's installed `node_modules` directories are copied into the
-candidate (copy-on-write where the filesystem supports it) before the check runs, so it
-needs no registry or install. Copies keep workspace links inside the candidate, so the
-candidate's own packages are tested. A changed lockfile is not reused, and the result's
-`dependencies` field says which happened; the check command must then install. Generated
-files a repository ignores (codegen output) are not copied: regenerate them in the command.
+Candidate checks run exactly the command supplied by the Validator in a materialized
+commit, with a scrubbed environment. No source worktree dependency caches, generated
+files or package-manager settings are imported. If the project requires setup, include
+its own bootstrap and check in the command. For tools that skip files in ignored
+directories, start the Factory run with an explicit `--runs` path outside the
+target checkout.
 
 Passing tests is evidence for the Validator's decision; it is not automatic task
 acceptance, publication, installation or merge permission. Report the candidate,

@@ -5,6 +5,15 @@ public API is still pre-1.0.
 
 ## Unreleased
 
+### Removed
+
+- The organization provisioning wizard, its release bootstrap, and generated
+  workstation setup. Use the checkout's `make install` and your own agent CLIs.
+- Automatic Node dependency copying and package-manager overrides during candidate
+  validation. Supply any required setup in the project's check command.
+- Host CA forwarding through seats and lanes. Configure a trusted agent wrapper
+  if that provider needs a workstation-specific trust store.
+
 ### Added
 
 - A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,

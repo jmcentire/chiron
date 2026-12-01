@@ -228,13 +228,9 @@ candidate guard were exercised on temporary repositories, not through a live lan
   nothing else (named `lane-kindex` rather than `kindex` so the rule cannot match a server
   of the operator's), and `Shell(*)`, so shell commands run without a question each, as in
   Codex lanes. The operator's own deny rules and Signet's hooks still apply.
-- **Cursor's co-author trailer.** Cursor adds `Co-authored-by: Cursor
-  <cursoragent@cursor.com>` to its commits itself, and the setting that turns it off is
-  accepted only in the operator's own `~/.cursor` configuration, which the Factory does not
-  touch. So the lane's clone gets a `commit-msg` hook that drops exactly that line, but only
-  when the clone has no `commit-msg` hook of its own; a repository's hook is never replaced.
-  A repository that routes hooks through `core.hooksPath` (husky, for example) keeps the
-  trailer on that lane's commits.
+- **Commit attribution.** Cursor 2026.11.19 supplied its own `Co-authored-by` trailer.
+  Lane setup leaves Git hooks and commit messages alone. Task commits carry the
+  `FactoryRun` and `Built-By` trailers from the run's builder brief.
 - **Where lane configuration goes.** Cursor offers one lane-scoped place: the project files
   `.cursor/hooks.json`, `.cursor/mcp.json` and `.cursor/cli.json` in its workspace. The
   wrapper writes them into the lane's clone when the session starts: four observation hooks

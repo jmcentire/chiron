@@ -575,8 +575,7 @@ class CursorAgent(Harness):
     for the lane's own Kindex server, named apart from any server of the operator's so the
     rule can match nothing else, and ``Shell(*)``, so shell commands run without a prompt
     each as a Codex lane's do; the operator's deny rules and Signet's hooks still decide
-    every command. A lane clone without a ``commit-msg`` hook of its own gets one that drops
-    Cursor's ``Co-authored-by: Cursor`` trailer (``native_session.cursor_plan``)."""
+    every command."""
 
     def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
              last_message_file: str = "", max_turns: int = 400,
@@ -894,8 +893,6 @@ HARNESSES: Mapping[str, Harness] = {
             f"runs `agent mcp enable {CURSOR_LANE_SERVER}` in the clone, approving that one "
             "server for this workspace only; if that fails and Cursor asks, answer it in the "
             "lane's window. "
-            "A commit-msg hook in the clone drops Cursor's co-author trailer, unless the clone "
-            "has its own commit-msg hook. "
             "Until the session reports starting it is `starting` and nothing is typed to it.")),
 }
 

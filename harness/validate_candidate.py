@@ -302,6 +302,7 @@ def _run_command(command: list[str], candidate: Path, result_root: Path,
                 child.wait()
                 code = 124
                 result["error"] = "test command timed out"
+            result["command_exit_code"] = child.returncode
         except OSError as error:
             code = 127
             result["error"] = str(error)
@@ -427,6 +428,8 @@ def main() -> int:
             lfs_objects=args.lfs_objects, require_lfs=args.require_lfs
         )
         evidence = json.loads((result / "result.json").read_text())
+        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
+              f"product acceptance not evaluated; {result}/result.json", flush=True)
         if "candidate" in evidence:
             candidate = evidence["candidate"]
             print(f"LFS: hydrated {candidate['lfs_hydrated']} file(s), "
@@ -436,10 +439,10 @@ def main() -> int:
             disposition = "retained" if evidence["candidate_retained"] else "not retained"
             print(f"Candidate path: {evidence['candidate_path']} ({disposition})")
         print(f"Validation: {evidence['status']} (exit {evidence['exit_code']})")
+        if "command_exit_code" in evidence and evidence["command_exit_code"] != code:
+            print(f"Command exit: {evidence['command_exit_code']}")
         if "error" in evidence:
             print(evidence["error"], file=sys.stderr)
-        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
-              f"product acceptance not evaluated; {result}/result.json")
         provenance = evidence["builder_provenance"]
         print(f"PR verification: {provenance['pr_verification']}; "
               f"System One: {provenance['system_one']['status']} "

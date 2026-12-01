@@ -15,7 +15,10 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -236,93 +239,50 @@ def retain_result(root: Path, result_root: Path, result: dict[str, Any]) -> None
         ) from error
 
 
-def validate(
-    runs: Path,
-    run: str,
-    repository: Path,
-    commit: str,
-    command: list[str],
-    *,
-    timeout: float | None = None,
-    lfs_objects: Path | None = None,
-    require_lfs: bool = False,
-) -> tuple[int, Path]:
-    root, task = load(runs, run)
-    if not command:
-        raise ValueError("supply the actual project test command after --")
-    if timeout is not None and timeout <= 0:
-        raise ValueError("timeout must be positive")
-    parent = root / "validation"
-    if parent.is_symlink():
-        raise ValueError("validation directory is a symlink")
-    parent.mkdir(mode=0o700, exist_ok=True)
-    result_root = parent / uuid.uuid4().hex
-    result_root.mkdir(mode=0o700)
-    mark_no_index(result_root)
-    candidate = result_root / "candidate"
-    result: dict[str, Any] = {
-        "run": run,
-        "requested_commit": commit,
-        "repository": str(repository.resolve()),
-        "command": command,
-        "candidate_path": str(candidate),
-        "started_at": dt.datetime.now(dt.UTC).isoformat(),
-    }
-    try:
-        # Candidate clones often share assets with the original local checkout.
-        # Read only local stores; never invoke git-lfs, fetch, hooks or smudge filters.
-        if lfs_objects is None:
-            for source in dict.fromkeys((repository.resolve(), Path(task["repository"]))):
-                common = Path(run_host_git(
-                    source, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                ).decode().strip())
-                local = common / "lfs" / "objects"
-                if local.is_dir():
-                    lfs_objects = local
-                    break
-        result["lfs"] = {"required": require_lfs,
-                         "objects": str(lfs_objects.resolve()) if lfs_objects else None}
-        materialized = materialize_commit(
-            repository,
-            commit,
-            candidate,
-            admit_symlinks=True,
-            contained_file_links=True,
-            contained_directory_links=True,
-            max_files=1000000,
-            max_total_bytes=16 * 1024**3,
-            lfs_objects=lfs_objects,
-            max_lfs_bytes=16 * 1024**3 if lfs_objects is not None else None,
-        )
-        result["candidate"] = dataclasses.asdict(materialized)
-        carried = lane_project_files(root, task, candidate, repository.resolve())
-        if carried:
-            whose = " and ".join(
-                _native.PROJECT_LABEL[agent] for agent, relatives in _native.PROJECT_FILES.items()
-                if any(relative == item.split(" ", 1)[0]
-                       or relative.startswith(item.split(" ", 1)[0] + "/")
-                       for item in carried for relative in relatives))
-            raise ValueError(
-                f"candidate commit carries a lane's own {whose} project configuration, which "
-                "is not part of the work: " + "; ".join(carried) + ". Take those paths out "
-                "of the commit and validate the new commit.")
-        if require_lfs and materialized.lfs_pointers_left:
-            raise ValueError(
-                f"candidate requires LFS content; {materialized.lfs_pointers_left} "
-                "pointer file(s) remain. Supply a complete local store with --lfs-objects."
-            )
-    except (ValueError, OSError, RuntimeError) as error:
-        # Evidence that could not be read is reported as that, not as a finding about the
-        # candidate: nothing was established against it and no check was run.
-        result.update(
-            exit_code=70,
-            status=("validation-unavailable" if isinstance(error, BaseUnavailable)
-                    else "validation-failed"),
-            error=str(error),
-            finished_at=dt.datetime.now(dt.UTC).isoformat(),
-        )
-        retain_result(root, result_root, result)
-        return 70, result_root
+def _inside_worktree(directory: Path) -> bool:
+    # A linked worktree has a .git file. An inaccessible ancestor cannot establish absence.
+    for ancestor in (directory, *directory.parents):
+        try:
+            (ancestor / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+@contextmanager
+def _candidate_directory(result_root: Path, target: Path, repository: Path) -> Iterator[Path]:
+    """Keep external runs' candidates with their evidence. Escape in-tree Git ignore rules."""
+    # Path spelling can differ even after resolve() on a case-insensitive volume.
+    checkouts = [repo for repo in (target, repository) if repo.is_dir()]
+    if not any(parent.samefile(repo) for parent in result_root.parents for repo in checkouts):
+        yield result_root / "candidate"
+        return
+
+    reasons = []
+    for base in dict.fromkeys((tempfile.gettempdir(), "/tmp", "/var/tmp")):
+        try:
+            directory = Path(base).resolve(strict=True)
+            if _inside_worktree(directory):
+                reasons.append(f"{base} is inside a Git worktree")
+                continue
+            scratch = tempfile.TemporaryDirectory(prefix="factory-validation-", dir=directory)
+        except OSError as error:
+            reasons.append(str(error))
+            continue
+        with scratch as name:
+            workspace = Path(name)
+            candidate = workspace / "candidate"
+            # A killed validator can leave scratch behind. Record where before filling it.
+            write_new(result_root / "candidate-path.txt", os.fsencode(candidate) + b"\n")
+            mark_no_index(workspace)
+            yield candidate
+        return
+    raise ValueError("no writable validation scratch outside a Git worktree: " + ", ".join(reasons))
+
+
+def _run_command(command: list[str], candidate: Path, result_root: Path,
+                 timeout: float | None, result: dict[str, Any]) -> int:
     env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
     env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     with (result_root / "output.log").open("xb") as stream:
@@ -347,9 +307,97 @@ def validate(
         except OSError as error:
             code = 127
             result["error"] = str(error)
+    return code
+
+
+def validate(
+    runs: Path,
+    run: str,
+    repository: Path,
+    commit: str,
+    command: list[str],
+    *,
+    timeout: float | None = None,
+    lfs_objects: Path | None = None,
+    require_lfs: bool = False,
+) -> tuple[int, Path]:
+    root, task = load(runs, run)
+    if not command:
+        raise ValueError("supply the actual project test command after --")
+    if timeout is not None and timeout <= 0:
+        raise ValueError("timeout must be positive")
+    parent = root / "validation"
+    if parent.is_symlink():
+        raise ValueError("validation directory is a symlink")
+    parent.mkdir(mode=0o700, exist_ok=True)
+    result_root = parent / uuid.uuid4().hex
+    result_root.mkdir(mode=0o700)
+    mark_no_index(result_root)
+    candidate: Path | None = None
+    result: dict[str, Any] = {
+        "run": run,
+        "requested_commit": commit,
+        "repository": str(repository.resolve()),
+        "command": command,
+        "candidate_path": None,
+        "started_at": dt.datetime.now(dt.UTC).isoformat(),
+    }
+    try:
+        with _candidate_directory(result_root, Path(task["repository"]), repository) as candidate:
+            result["candidate_path"] = str(candidate)
+            # Candidate clones often share assets with the original local checkout.
+            # Read only local stores; never invoke git-lfs, fetch, hooks or smudge filters.
+            if lfs_objects is None:
+                for source in dict.fromkeys((repository.resolve(), Path(task["repository"]))):
+                    common = Path(run_host_git(
+                        source, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    ).decode().strip())
+                    local = common / "lfs" / "objects"
+                    if local.is_dir():
+                        lfs_objects = local
+                        break
+            result["lfs"] = {"required": require_lfs,
+                             "objects": str(lfs_objects.resolve()) if lfs_objects else None}
+            materialized = materialize_commit(
+                repository,
+                commit,
+                candidate,
+                admit_symlinks=True,
+                contained_file_links=True,
+                contained_directory_links=True,
+                max_files=1000000,
+                max_total_bytes=16 * 1024**3,
+                lfs_objects=lfs_objects,
+                max_lfs_bytes=16 * 1024**3 if lfs_objects is not None else None,
+            )
+            result["candidate"] = dataclasses.asdict(materialized)
+            carried = lane_project_files(root, task, candidate, repository.resolve())
+            if carried:
+                whose = " and ".join(
+                    _native.PROJECT_LABEL[agent]
+                    for agent, relatives in _native.PROJECT_FILES.items()
+                    if any(relative == item.split(" ", 1)[0]
+                           or relative.startswith(item.split(" ", 1)[0] + "/")
+                           for item in carried for relative in relatives))
+                raise ValueError(
+                    f"candidate commit carries a lane's own {whose} project configuration, which "
+                    "is not part of the work: " + "; ".join(carried) + ". Take those paths out "
+                    "of the commit and validate the new commit.")
+            if require_lfs and materialized.lfs_pointers_left:
+                raise ValueError(
+                    f"candidate requires LFS content; {materialized.lfs_pointers_left} "
+                    "pointer file(s) remain. Supply a complete local store with --lfs-objects."
+                )
+            code = _run_command(command, candidate, result_root, timeout, result)
+            status = "tests-passed" if code == 0 else "tests-failed"
+    except (ValueError, OSError, RuntimeError) as error:
+        code = 70
+        status = ("validation-unavailable" if isinstance(error, BaseUnavailable)
+                  else "validation-failed")
+        result["error"] = str(error)
     result.update(
-        exit_code=code,
-        status="tests-passed" if code == 0 else "tests-failed",
+        exit_code=code, status=status,
+        candidate_retained=candidate is not None and candidate.is_dir(),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     retain_result(root, result_root, result)
@@ -386,15 +434,12 @@ def main() -> int:
             print(f"LFS: hydrated {candidate['lfs_hydrated']} file(s), "
                   f"{candidate['lfs_bytes']} bytes; "
                   f"{candidate['lfs_pointers_left']} pointer file(s) remain")
-        dependencies = evidence.get("dependencies", {})
-        if dependencies.get("status") == "reused":
-            print(f"Dependencies: copied {', '.join(dependencies['copied'])} from "
-                  f"{dependencies['source']} (lockfiles match)")
-            if dependencies.get("generated"):
-                print(f"Generated code: copied {', '.join(dependencies['generated'])}")
-        elif dependencies.get("status") == "not-reused":
-            print(f"Dependencies: not reused ({dependencies['reason']}); "
-                  "the check command must install them")
+        if evidence["candidate_path"]:
+            disposition = "retained" if evidence["candidate_retained"] else "not retained"
+            print(f"Candidate path: {evidence['candidate_path']} ({disposition})")
+        print(f"Validation: {evidence['status']} (exit {evidence['exit_code']})")
+        if "error" in evidence:
+            print(evidence["error"], file=sys.stderr)
         print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
               f"product acceptance not evaluated; {result}/result.json")
         provenance = evidence["builder_provenance"]

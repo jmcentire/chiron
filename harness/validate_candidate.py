@@ -251,11 +251,9 @@ def _inside_worktree(directory: Path) -> bool:
 
 
 @contextmanager
-def _candidate_directory(result_root: Path, target: Path, repository: Path) -> Iterator[Path]:
+def _candidate_directory(result_root: Path) -> Iterator[Path]:
     """Keep external runs' candidates with their evidence. Escape in-tree Git ignore rules."""
-    # Path spelling can differ even after resolve() on a case-insensitive volume.
-    checkouts = [repo for repo in (target, repository) if repo.is_dir()]
-    if not any(parent.samefile(repo) for parent in result_root.parents for repo in checkouts):
+    if not _inside_worktree(result_root):
         yield result_root / "candidate"
         return
 
@@ -343,7 +341,7 @@ def validate(
         "started_at": dt.datetime.now(dt.UTC).isoformat(),
     }
     try:
-        with _candidate_directory(result_root, Path(task["repository"]), repository) as candidate:
+        with _candidate_directory(result_root) as candidate:
             result["candidate_path"] = str(candidate)
             # Candidate clones often share assets with the original local checkout.
             # Read only local stores; never invoke git-lfs, fetch, hooks or smudge filters.

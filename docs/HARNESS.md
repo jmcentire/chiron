@@ -1111,12 +1111,12 @@ results state whether pointers remained, what ran, and its exit status.
 Candidate checks run exactly the command supplied by the Validator in a materialized
 commit, with a scrubbed environment. No source worktree dependency caches, generated
 files or package-manager settings are imported. If the project requires setup, include
-its own bootstrap and check in the command. When the run is inside the target or
-candidate checkout, validation uses a temporary directory outside Git worktrees so
-file discovery can see the candidate. Validation records its location in
+its own bootstrap and check in the command. When the run is inside any Git worktree,
+validation uses a temporary directory outside Git worktrees so file discovery can see
+the candidate. Validation records its location in
 `candidate-path.txt` before materialization and removes the directory after the check.
-External run roots keep the candidate alongside the evidence. In both cases the run
-retains the command, its output and status, and the path used for the candidate.
+Run roots outside all Git worktrees keep the candidate alongside the evidence. In both
+cases the run retains the command, its output and status, and the path used for the candidate.
 
 Passing tests is evidence for the Validator's decision; it is not automatic task
 acceptance, publication, installation or merge permission. Report the candidate,

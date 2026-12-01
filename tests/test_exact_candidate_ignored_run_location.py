@@ -28,11 +28,11 @@ Red when the candidate is laid out where the project's ``.factory`` ignore rule
 hides it (discovery finds nothing, so the bad candidate "passes" and the
 corrected one passes unexamined), when the caller's working tree or HEAD stands
 in for the pinned commit (wrong digest, an untracked failing test, or the wrong
-verdict), or when the retained result names another commit.
+verdict), or when the retained result records another candidate commit.
 
 Limits: ignore-awareness is exercised through Git's ignore evaluation only, and
 the result is read from the returned exit code and the retained check output;
-no field of ``result.json`` other than the commit it names is asserted.
+no field of ``result.json`` other than ``candidate.commit`` is asserted.
 """
 
 from __future__ import annotations
@@ -177,10 +177,8 @@ def test_ignored_default_run_location_still_examines_the_exact_committed_candida
 
     assert seen_bad["check reports"] == [{"discovered": examined(bad), "failed": [TEST_FILE]}]
     assert seen_bad["exit code"] != 0
-    assert bad in json.dumps(seen_bad["result"])
-    assert corrected not in json.dumps(seen_bad["result"])
+    assert seen_bad["result"]["candidate"]["commit"] == bad
 
     assert seen_corrected["check reports"] == [{"discovered": examined(corrected), "failed": []}]
     assert seen_corrected["exit code"] == 0
-    assert corrected in json.dumps(seen_corrected["result"])
-    assert bad not in json.dumps(seen_corrected["result"])
+    assert seen_corrected["result"]["candidate"]["commit"] == corrected

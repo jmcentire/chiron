@@ -1277,7 +1277,7 @@ def _start_locked(runs: Path, run: str) -> None:
         if (root / "orchestrator-process.json").is_file():
             lifecycle_env = {key: os.environ[key] for key in (
                 "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
-                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV,
+                "GH_CONFIG_DIR", *GITHUB_ENV,
             ) if key in os.environ}
             lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
             fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY

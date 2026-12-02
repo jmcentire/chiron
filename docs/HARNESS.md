@@ -110,12 +110,6 @@ started through the operator's launcher on a terminal the lane wrapper owns
   operator's login shell defines it, otherwise the `claude` executable. A shell function is
   run by the login shell (`$SHELL -l -c`), which sources the operator's profile itself. The
   API-billing variables are unset immediately before the launcher runs; none is ever set.
-- **Certificates (opt-in).** Seats and lanes start from a rebuilt environment that drops
-  certificate settings. With `FACTORY_PASS_CA_CERTS=1` exported before the run starts,
-  `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
-  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`, when set, reach every seat, lane and resume.
-  Use it when a seat fails with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`. Without the switch,
-  nothing changes.
 - **What is added.** `--name=<run>-<slot>`, `--session-id <uuid>` (or `--resume <uuid>` to
   continue), `--settings <file>` carrying four observation hooks beside the operator's own,
   the assigned `--model`/`--effort` if any, the lane's Kindex by `--mcp-config`, and the
@@ -234,13 +228,9 @@ candidate guard were exercised on temporary repositories, not through a live lan
   nothing else (named `lane-kindex` rather than `kindex` so the rule cannot match a server
   of the operator's), and `Shell(*)`, so shell commands run without a question each, as in
   Codex lanes. The operator's own deny rules and Signet's hooks still apply.
-- **Cursor's co-author trailer.** Cursor adds `Co-authored-by: Cursor
-  <cursoragent@cursor.com>` to its commits itself, and the setting that turns it off is
-  accepted only in the operator's own `~/.cursor` configuration, which the Factory does not
-  touch. So the lane's clone gets a `commit-msg` hook that drops exactly that line, but only
-  when the clone has no `commit-msg` hook of its own; a repository's hook is never replaced.
-  A repository that routes hooks through `core.hooksPath` (husky, for example) keeps the
-  trailer on that lane's commits.
+- **Commit attribution.** Cursor 2026.11.19 supplied its own `Co-authored-by` trailer.
+  Lane setup leaves Git hooks and commit messages alone. Task commits carry the
+  `FactoryRun` and `Built-By` trailers from the run's builder brief.
 - **Where lane configuration goes.** Cursor offers one lane-scoped place: the project files
   `.cursor/hooks.json`, `.cursor/mcp.json` and `.cursor/cli.json` in its workspace. The
   wrapper writes them into the lane's clone when the session starts: four observation hooks
@@ -1118,14 +1108,15 @@ replacement objects, smudge filters or network downloads. Use `--require-lfs` wh
 need hydrated assets and `--lfs-objects PATH` for an explicit local object store. Retained
 results state whether pointers remained, what ran, and its exit status.
 
-Node repositories: when every Node lockfile in the candidate (`pnpm-lock.yaml`,
-`package-lock.json`, `yarn.lock`, `bun.lock`, ...) is byte-identical to the `--repo`
-checkout's, that checkout's installed `node_modules` directories are copied into the
-candidate (copy-on-write where the filesystem supports it) before the check runs, so it
-needs no registry or install. Copies keep workspace links inside the candidate, so the
-candidate's own packages are tested. A changed lockfile is not reused, and the result's
-`dependencies` field says which happened; the check command must then install. Generated
-files a repository ignores (codegen output) are not copied: regenerate them in the command.
+Candidate checks run exactly the command supplied by the Validator in a materialized
+commit, with a scrubbed environment. No source worktree dependency caches, generated
+files or package-manager settings are imported. If the project requires setup, include
+its own bootstrap and check in the command. When the run is inside any Git worktree,
+validation uses a temporary directory outside Git worktrees so file discovery can see
+the candidate. Validation records its location in
+`candidate-path.txt` before materialization and removes the directory after the check.
+Run roots outside all Git worktrees keep the candidate alongside the evidence. In both
+cases the run retains the command, its output and status, and the path used for the candidate.
 
 Passing tests is evidence for the Validator's decision; it is not automatic task
 acceptance, publication, installation or merge permission. Report the candidate,

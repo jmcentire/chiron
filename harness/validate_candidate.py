@@ -12,12 +12,13 @@ import datetime as dt
 import importlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -238,104 +239,74 @@ def retain_result(root: Path, result_root: Path, result: dict[str, Any]) -> None
         ) from error
 
 
-#: Lockfiles that pin a Node dependency install; a byte-identical one makes an install reusable.
-NODE_LOCKFILES = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
-                  "bun.lock", "bun.lockb")
-#: Ignored directories a repository's setup generates; only these are carried, never other
-#: ignored files (environment files, credentials).
-GENERATED_DIRS = ("__generated__",)
-
-
-def reuse_dependencies(candidate: Path, source: Path) -> dict[str, Any]:
-    """Copy the source checkout's installed node_modules into the candidate when its lockfiles
-    match, so checks run without a package registry or a package manager install.
-
-    Copies, not links: a linked node_modules resolves workspace packages to the source
-    checkout's files, not the candidate's. A copy keeps its relative links inside the candidate.
-    Copy-on-write clones where the filesystem has them. Nothing happens for a repository with
-    no Node lockfile."""
-    locks = [name for name in NODE_LOCKFILES if (candidate / name).is_file()]
-    if not locks:
-        return {"status": "not-node"}
-    for name in locks:
-        installed_lock = source / name
-        same = (installed_lock.is_file()
-                and installed_lock.read_bytes() == (candidate / name).read_bytes())
-        if not same:
-            return {"status": "not-reused", "reason": f"{name} differs from the source checkout"}
-    copied = []
-    for manifest in sorted(candidate.rglob("package.json")):
-        relative = manifest.parent.relative_to(candidate)
-        if _clone_missing(source / relative / "node_modules", manifest.parent / "node_modules"):
-            copied.append((relative / "node_modules").as_posix())
-    # The repository's own setup writes generated code it does not commit (seen: bff-site's
-    # services/*/src/sdks/__generated__); the matching install was built against it.
-    generated = []
-    listing = run_host_git(source, ["ls-files", "-z", "--others", "--ignored",
-                                    "--exclude-standard", "--directory"])
-    for entry in listing.decode("utf-8", errors="replace").split("\0"):
-        relative = Path(entry.rstrip("/"))
-        if (relative.name in GENERATED_DIRS and ".." not in relative.parts
-                and not relative.is_absolute()
-                and _clone_missing(source / relative, candidate / relative)):
-            generated.append(relative.as_posix())
-    return {"status": "reused" if copied else "none-installed", "source": str(source),
-            "copied": copied, "generated": generated}
-
-
-def _clone_missing(installed: Path, target: Path) -> bool:
-    """Copy-on-write clone a real directory the candidate lacks; False when there is none."""
-    if (not installed.is_dir() or installed.is_symlink() or target.exists()
-            or target.is_symlink() or not target.parent.is_dir()):
-        return False
-    clone = ["cp", "-cRP"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]
-    if subprocess.run([*clone, str(installed), str(target)], capture_output=True).returncode:
-        shutil.rmtree(target, ignore_errors=True)  # a partial clone, in the candidate
-        subprocess.run(["cp", "-RP", str(installed), str(target)], check=True,
-                       capture_output=True)  # no clone support: an ordinary copy
-    return True
-
-
-def _ignored(path: Path) -> bool:
-    """Whether the repository that contains ``path`` ignores it (a run under <target>/.factory).
-
-    Asked of that repository, not --repo: the documented --repo is the run's own checkout under
-    <target>/.factory/checkouts, a different repository. False outside any repository."""
-    try:
-        top = run_host_git(path, ["rev-parse", "--show-toplevel"]).decode().strip()
-        run_host_git(top, ["check-ignore", "-q", str(path)])
-    except HostGitError:
-        return False
-    return True
-
-
-def _default_pnpm_home() -> Path:
-    """Resolve pnpm's default from the operator's environment and home."""
-    data_home = os.environ.get("XDG_DATA_HOME")
-    if data_home:
-        return Path(data_home) / "pnpm"
-    if sys.platform == "darwin":
-        return Path.home() / "Library/pnpm"
-    if sys.platform == "win32":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        return Path(local_app_data) / "pnpm" if local_app_data else Path.home() / ".pnpm"
-    return Path.home() / ".local/share/pnpm"
-
-
-def _unsafe_pnpm_home_path(path: Path) -> bool:
-    """Treat unusable paths and paths within a workspace as unsafe."""
-    try:
-        # A new cache may have no .tools yet. A symlink loop is different:
-        # Python 3.13's non-strict resolve can leave it unresolved.
+def _inside_worktree(directory: Path) -> bool:
+    # A linked worktree has a .git file. An inaccessible ancestor cannot establish absence.
+    for ancestor in (directory, *directory.parents):
         try:
-            path.stat()
+            (ancestor / ".git").lstat()
         except FileNotFoundError:
-            pass
-        resolved = path.resolve(strict=False)
-        return any((parent / "pnpm-workspace.yaml").is_file()
-                   for parent in (resolved, *resolved.parents))
-    except (OSError, RuntimeError):
+            continue
         return True
+    return False
+
+
+@contextmanager
+def _candidate_directory(result_root: Path) -> Iterator[Path]:
+    """Keep external runs' candidates with their evidence. Escape in-tree Git ignore rules."""
+    if not _inside_worktree(result_root):
+        yield result_root / "candidate"
+        return
+
+    reasons = []
+    for base in dict.fromkeys((tempfile.gettempdir(), "/tmp", "/var/tmp")):
+        try:
+            directory = Path(base).resolve(strict=True)
+            if _inside_worktree(directory):
+                reasons.append(f"{base} is inside a Git worktree")
+                continue
+            scratch = tempfile.TemporaryDirectory(prefix="factory-validation-", dir=directory)
+        except OSError as error:
+            reasons.append(str(error))
+            continue
+        with scratch as name:
+            workspace = Path(name)
+            candidate = workspace / "candidate"
+            # A killed validator can leave scratch behind. Record where before filling it.
+            write_new(result_root / "candidate-path.txt", os.fsencode(candidate) + b"\n")
+            mark_no_index(workspace)
+            yield candidate
+        return
+    raise ValueError("no writable validation scratch outside a Git worktree: " + ", ".join(reasons))
+
+
+def _run_command(command: list[str], candidate: Path, result_root: Path,
+                 timeout: float | None, result: dict[str, Any]) -> int:
+    env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
+    env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    with (result_root / "output.log").open("xb") as stream:
+        try:
+            child = subprocess.Popen(
+                command,
+                cwd=candidate,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # This group was created for this exact test command; no name-based cleanup.
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                code = 124
+                result["error"] = "test command timed out"
+            result["command_exit_code"] = child.returncode
+        except OSError as error:
+            code = 127
+            result["error"] = str(error)
+    return code
 
 
 def validate(
@@ -361,138 +332,71 @@ def validate(
     result_root = parent / uuid.uuid4().hex
     result_root.mkdir(mode=0o700)
     mark_no_index(result_root)
-    candidate = result_root / "candidate"
-    if (any((repository / name).is_file() for name in NODE_LOCKFILES)
-            and _ignored(result_root)):
-        # Ignore-aware tools (oxlint, eslint) skip every file of a candidate inside the
-        # repository's ignored .factory tree, so a Node candidate is built outside it.
-        # run-checkout.sh clean removes it with the run's other validation copies.
-        # shortcut: on Linux a tmpfs TMPDIR turns the node_modules clone into a full copy;
-        # place the scratch on the target's filesystem if Linux runs need it.
-        scratch = Path(tempfile.mkdtemp(prefix="factory-candidate-"))
-        mark_no_index(scratch)
-        candidate.symlink_to(scratch / "candidate")
-        candidate = scratch / "candidate"
+    candidate: Path | None = None
     result: dict[str, Any] = {
         "run": run,
         "requested_commit": commit,
         "repository": str(repository.resolve()),
         "command": command,
-        "candidate_path": str(candidate),
+        "candidate_path": None,
         "started_at": dt.datetime.now(dt.UTC).isoformat(),
     }
     try:
-        # Candidate clones often share assets with the original local checkout.
-        # Read only local stores; never invoke git-lfs, fetch, hooks or smudge filters.
-        if lfs_objects is None:
-            for source in dict.fromkeys((repository.resolve(), Path(task["repository"]))):
-                common = Path(run_host_git(
-                    source, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                ).decode().strip())
-                local = common / "lfs" / "objects"
-                if local.is_dir():
-                    lfs_objects = local
-                    break
-        result["lfs"] = {"required": require_lfs,
-                         "objects": str(lfs_objects.resolve()) if lfs_objects else None}
-        materialized = materialize_commit(
-            repository,
-            commit,
-            candidate,
-            admit_symlinks=True,
-            contained_file_links=True,
-            contained_directory_links=True,
-            max_files=1000000,
-            max_total_bytes=16 * 1024**3,
-            lfs_objects=lfs_objects,
-            max_lfs_bytes=16 * 1024**3 if lfs_objects is not None else None,
-        )
-        result["candidate"] = dataclasses.asdict(materialized)
-        carried = lane_project_files(root, task, candidate, repository.resolve())
-        if carried:
-            whose = " and ".join(
-                _native.PROJECT_LABEL[agent] for agent, relatives in _native.PROJECT_FILES.items()
-                if any(relative == item.split(" ", 1)[0]
-                       or relative.startswith(item.split(" ", 1)[0] + "/")
-                       for item in carried for relative in relatives))
-            raise ValueError(
-                f"candidate commit carries a lane's own {whose} project configuration, which "
-                "is not part of the work: " + "; ".join(carried) + ". Take those paths out "
-                "of the commit and validate the new commit.")
-        if require_lfs and materialized.lfs_pointers_left:
-            raise ValueError(
-                f"candidate requires LFS content; {materialized.lfs_pointers_left} "
-                "pointer file(s) remain. Supply a complete local store with --lfs-objects."
+        with _candidate_directory(result_root) as candidate:
+            result["candidate_path"] = str(candidate)
+            # Candidate clones often share assets with the original local checkout.
+            # Read only local stores; never invoke git-lfs, fetch, hooks or smudge filters.
+            if lfs_objects is None:
+                for source in dict.fromkeys((repository.resolve(), Path(task["repository"]))):
+                    common = Path(run_host_git(
+                        source, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    ).decode().strip())
+                    local = common / "lfs" / "objects"
+                    if local.is_dir():
+                        lfs_objects = local
+                        break
+            result["lfs"] = {"required": require_lfs,
+                             "objects": str(lfs_objects.resolve()) if lfs_objects else None}
+            materialized = materialize_commit(
+                repository,
+                commit,
+                candidate,
+                admit_symlinks=True,
+                contained_file_links=True,
+                contained_directory_links=True,
+                max_files=1000000,
+                max_total_bytes=16 * 1024**3,
+                lfs_objects=lfs_objects,
+                max_lfs_bytes=16 * 1024**3 if lfs_objects is not None else None,
             )
+            result["candidate"] = dataclasses.asdict(materialized)
+            carried = lane_project_files(root, task, candidate, repository.resolve())
+            if carried:
+                whose = " and ".join(
+                    _native.PROJECT_LABEL[agent]
+                    for agent, relatives in _native.PROJECT_FILES.items()
+                    if any(relative == item.split(" ", 1)[0]
+                           or relative.startswith(item.split(" ", 1)[0] + "/")
+                           for item in carried for relative in relatives))
+                raise ValueError(
+                    f"candidate commit carries a lane's own {whose} project configuration, which "
+                    "is not part of the work: " + "; ".join(carried) + ". Take those paths out "
+                    "of the commit and validate the new commit.")
+            if require_lfs and materialized.lfs_pointers_left:
+                raise ValueError(
+                    f"candidate requires LFS content; {materialized.lfs_pointers_left} "
+                    "pointer file(s) remain. Supply a complete local store with --lfs-objects."
+                )
+            code = _run_command(command, candidate, result_root, timeout, result)
+            status = "tests-passed" if code == 0 else "tests-failed"
     except (ValueError, OSError, RuntimeError) as error:
-        # Evidence that could not be read is reported as that, not as a finding about the
-        # candidate: nothing was established against it and no check was run.
-        result.update(
-            exit_code=70,
-            status=("validation-unavailable" if isinstance(error, BaseUnavailable)
-                    else "validation-failed"),
-            error=str(error),
-            finished_at=dt.datetime.now(dt.UTC).isoformat(),
-        )
-        retain_result(root, result_root, result)
-        return 70, result_root
-    try:
-        result["dependencies"] = reuse_dependencies(candidate, repository.resolve())
-    except (OSError, subprocess.SubprocessError, HostGitError) as error:
-        result["dependencies"] = {"status": "not-reused", "reason": str(error)}
-    env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
-    env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    if result["dependencies"].get("status") == "reused":
-        # Check with the copied install: pnpm's pre-run install would refetch from the
-        # repository's registries (no credentials here) and empty node_modules on failure.
-        env.update(npm_config_verify_deps_before_run="false",
-                   pnpm_config_verify_deps_before_run="false")
-        # Corepack's cache holds the pinned package manager the source install already used.
-        cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-        corepack = Path(os.environ.get("COREPACK_HOME") or Path(cache) / "node/corepack")
-        if corepack.is_dir():
-            env["COREPACK_HOME"] = str(corepack)
-    with (result_root / "output.log").open("xb") as stream:
-        temporary_pnpm_home = None
-        try:
-            pnpm_home = os.environ.get("PNPM_HOME") or str(_default_pnpm_home())
-            # pnpm self-installs from .tools/pnpm and recurses if that folder is in a
-            # workspace. Swap in a temporary home when the install path resolves into one.
-            if _unsafe_pnpm_home_path(candidate / pnpm_home / ".tools/pnpm"):
-                temp_parent = Path(tempfile.gettempdir())
-                if _unsafe_pnpm_home_path(temp_parent):
-                    temp_parent = Path.home()
-                temporary_pnpm_home = tempfile.mkdtemp(prefix="factory-pnpm-home-", dir=temp_parent)
-                if _unsafe_pnpm_home_path(Path(temporary_pnpm_home)):
-                    raise OSError("temporary pnpm home is inside a pnpm workspace")
-                pnpm_home = str(Path(temporary_pnpm_home).resolve())
-            env["PNPM_HOME"] = pnpm_home
-            child = subprocess.Popen(
-                command,
-                cwd=candidate,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            try:
-                code = child.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                # This group was created for this exact test command; no name-based cleanup.
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                code = 124
-                result["error"] = "test command timed out"
-        except OSError as error:
-            code = 127
-            result["error"] = str(error)
-        finally:
-            if temporary_pnpm_home is not None:
-                shutil.rmtree(temporary_pnpm_home, ignore_errors=True)
+        code = 70
+        status = ("validation-unavailable" if isinstance(error, BaseUnavailable)
+                  else "validation-failed")
+        result["error"] = str(error)
     result.update(
-        exit_code=code,
-        status="tests-passed" if code == 0 else "tests-failed",
+        exit_code=code, status=status,
+        candidate_retained=candidate is not None and candidate.is_dir(),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     retain_result(root, result_root, result)
@@ -524,22 +428,21 @@ def main() -> int:
             lfs_objects=args.lfs_objects, require_lfs=args.require_lfs
         )
         evidence = json.loads((result / "result.json").read_text())
+        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
+              f"product acceptance not evaluated; {result}/result.json", flush=True)
         if "candidate" in evidence:
             candidate = evidence["candidate"]
             print(f"LFS: hydrated {candidate['lfs_hydrated']} file(s), "
                   f"{candidate['lfs_bytes']} bytes; "
                   f"{candidate['lfs_pointers_left']} pointer file(s) remain")
-        dependencies = evidence.get("dependencies", {})
-        if dependencies.get("status") == "reused":
-            print(f"Dependencies: copied {', '.join(dependencies['copied'])} from "
-                  f"{dependencies['source']} (lockfiles match)")
-            if dependencies.get("generated"):
-                print(f"Generated code: copied {', '.join(dependencies['generated'])}")
-        elif dependencies.get("status") == "not-reused":
-            print(f"Dependencies: not reused ({dependencies['reason']}); "
-                  "the check command must install them")
-        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
-              f"product acceptance not evaluated; {result}/result.json")
+        if evidence["candidate_path"]:
+            disposition = "retained" if evidence["candidate_retained"] else "not retained"
+            print(f"Candidate path: {evidence['candidate_path']} ({disposition})")
+        print(f"Validation: {evidence['status']} (exit {evidence['exit_code']})")
+        if "command_exit_code" in evidence and evidence["command_exit_code"] != code:
+            print(f"Command exit: {evidence['command_exit_code']}")
+        if "error" in evidence:
+            print(evidence["error"], file=sys.stderr)
         provenance = evidence["builder_provenance"]
         print(f"PR verification: {provenance['pr_verification']}; "
               f"System One: {provenance['system_one']['status']} "

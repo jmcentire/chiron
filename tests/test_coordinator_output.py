@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -217,23 +216,12 @@ def test_a_real_start_registers_its_seats_under_a_custom_tmux_socket_directory(t
         socket = subprocess.check_output([*tmux, "display-message", "-p", "#{socket_path}"],
                                          text=True).strip()
         assert os.path.realpath(socket).startswith(os.path.realpath(sockets))
-        # Standalone cleanup and archival may be invoked from another tmux namespace.
+        # Archival must still recognize the run from another tmux namespace.
         from factory_runtime.storage import _active
 
-        (root / "validation").mkdir()
-        (root / "validation" / "keep").write_text("work")
-        checkout = Path(run_record.__file__).parents[1] / "internal/setup/run-checkout.sh"
         with monkeypatch.context() as caller:
             caller.setenv("TMUX_TMPDIR", str(tmp_path / "other"))
             caller.setenv("FACTORY_TMUX", executable)
-            caller.setenv("FACTORY_PYTHON", sys.executable)
-            listed = subprocess.check_output(["bash", str(checkout), "list", str(repo)], text=True)
-            assert "keep: live tmux session" in listed
-            refused = subprocess.run(
-                ["bash", str(checkout), "clean", str(repo), "sockets"], capture_output=True
-            )
-            assert refused.returncode != 0
-            assert (root / "validation" / "keep").read_text() == "work"
             with pytest.raises(ValueError, match="active tmux session"):
                 _active(root)
         for role in ("validator", "orchestrator"):

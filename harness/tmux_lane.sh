@@ -1290,10 +1290,12 @@ PY
   CODEX_POLICY_ARG="${CODEX_SANDBOX_ARG:---ask-for-approval never}"
   # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
   # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
+  # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
+  # their profile, which can rebuild PATH and drop the lane's tools.
   case "$AGENT" in
     codex-ollama)
       # The one lane that still runs `codex exec` (with --oss): see the note where AGENT is set.
-      printf -v LANE_CMD '%s %s -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s exec %s --json -C %q -c %q -c %q -c %q -c %q -' \
+      printf -v LANE_CMD '%s %s -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s exec %s --json -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false -' \
         "$ENV_PREFIX" "$WRAP" "$FACTORY_PYTHON" "$D/codex_lane_session.py" \
         "$PROMPT" "$THREAD_FILE" "$CODEX_EVENTS" "$ROOT" "$LANE" "$BOUNDARY_CODEX_ARGS" "$CODEX_POLICY_ARG" "$LOCAL_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_OVERRIDE" ;;
@@ -1305,7 +1307,7 @@ PY
       # about trust is decided here.
       CODEX_HOOK_TRUST_ARG=""
       [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
-      printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q' \
+      printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false' \
         "$ENV_PREFIX" "$WRAP" "$THREAD_FILE" "$PROMPT" "$CODEX_POLICY_ARG" "$CODEX_HOOK_TRUST_ARG" "$LOCAL_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_OVERRIDE" ;;
     cursor-agent|claude|claude-ollama|agy|muse|prime-agent)
@@ -1467,7 +1469,7 @@ PY
     fi ;;
   esac
   [ -z "$WALL_CAP_S" ] || echo "tmux-lane: capped at $((WALL_CAP_S / 60)) min wall clock${SPEND_CAP:+ (\$$SPEND_CAP at \$$RATE/h)}"
-  echo "tmux-lane: wakes land in $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl"
+  echo "tmux-lane: wake events are appended on demand to $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl"
   echo "tmux-lane: the entire repository is now agent-owned; do not run host Git there"
   exit 0
 fi

@@ -1698,6 +1698,7 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     expected = ('shell_environment_policy={inherit="core",ignore_default_excludes=false,'
                 f'set={{DENO_DIR="{store}"}}}}')
     assert _policy(call) == expected
+    assert "allow_login_shell=false" in shlex.split(call)
     expected_path = os.pathsep.join((supplied_path, "/usr/sbin", "/sbin"))
     [launch_path] = [token.removeprefix("PATH=") for token in shlex.split(call)
                      if token.startswith("PATH=")]
@@ -1724,6 +1725,7 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     respawn = next(line for line in lanes.tmux_log.read_text().splitlines()
                    if "respawn-pane" in line)
     assert _policy(respawn) == expected
+    assert "allow_login_shell=false" in shlex.split(respawn)
     assert f"PATH={launch_path}" in shlex.split(respawn)
 
 
@@ -2000,6 +2002,7 @@ def test_explicit_codex_ollama_retains_its_separate_exec_transport(tmp_path: Pat
     [call] = lanes.windows("coder")
     assert "codex_lane_session.py" in call
     assert "exec" in call and "--oss" in call and "--local-provider ollama" in call
+    assert "allow_login_shell=false" in shlex.split(call)
     assert "--no-daemon" not in call and "--session-agent codex-interactive" not in call
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert row["agent"] == "codex-ollama"

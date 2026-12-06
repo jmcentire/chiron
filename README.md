@@ -262,6 +262,10 @@ state don't count, and an absent, duplicate, skipped, or pending expected check
 cannot trigger shutdown. A complete explicit set can still be checked if the PR
 merged between polls; the merge itself does not count as green. The terminal receipt and diagnostic log stay under the run root.
 
+An interrupted native Validator can resume its own run after teardown is verified.
+Factory retains its incomplete receipt and rejoins the saved conversation. A completed
+CI-green run, a deliberately closed or kickoff run, and a teardown still pending do not reopen.
+
 Inspect storage before deciding what to reclaim:
 
 ```sh

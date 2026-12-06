@@ -339,11 +339,20 @@ def test_native_conversation_and_restart_keep_identity(native_case, tmp_path):
     for slot in ('orchestrator', 'validator'):
         record = native_case['runs'] / 'native-acceptance' / f'{slot}-process.json'
         original_processes.append(json.loads(record.read_text()))
-    execute(['tmux', '-L', run['tmux_socket'], 'kill-server'], native_case['env'])
-    # kill-server returns before its old pane wrappers finish handling SIGHUP.
-    # This test covers restart after shutdown, not a concurrent shutdown/start.
-    # Wait for the captured test-owned processes, never a replacement PID or
-    # another user's session, and leave every identity/no-replay assertion intact.
+    # Require the real watcher to retire the run before restarting. Killing tmux
+    # here could prevent the watcher from recording the terminal state under test.
+    root = native_case['runs'] / 'native-acceptance'
+    terminal = root / 'lifecycle-terminal.json'
+
+    def stopped_receipt():
+        if terminal.is_file():
+            record = json.loads(terminal.read_text())
+            if record['teardown'] == 'stopped':
+                return record
+
+    retired = wait_for(stopped_receipt)
+    assert retired['reason'] == 'validator-exited'
+    assert retired['outcome'] == 'incomplete'
     def previous_processes_exited():
         for record in original_processes:
             for kind in ('worker', 'wrapper'):
@@ -356,6 +365,9 @@ def test_native_conversation_and_restart_keep_identity(native_case, tmp_path):
         return True
     wait_for(previous_processes_exited)
     start(native_case)
+    assert not terminal.exists()
+    retained = list(root.glob('lifecycle-terminal.reopened-*.json'))
+    assert [json.loads(path.read_text()) for path in retained] == [retired]
     resumed = wait_for(lambda: next((e for e in read_events(native_case['log'])
                                    if '--resume' in e.get('argv', [])
                                    and session in e['argv']), None))

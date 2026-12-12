@@ -23,6 +23,8 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Start coordinator seats through owner-only launcher files so long operator PATHs fit tmux. GitHub credentials remain out of the launcher files.
+
 - Codex lanes and resident Codex seats run commands outside a login shell
   (`allow_login_shell=false`), so the operator's shell profile can no longer drop the lane's
   tools from PATH (`command not found: git`).

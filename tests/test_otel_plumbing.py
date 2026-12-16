@@ -422,7 +422,7 @@ def test_telemetry_off_adds_no_tmux_plumbing(monkeypatch: pytest.MonkeyPatch) ->
     settings = {"FACTORY_OTEL_HEADERS": f"X-Off={SENTINEL}", "FACTORY_OTEL_USER_ID": "u"}
     for case in ({"FACTORY_OTEL": "off", "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:9"},
                  {"FACTORY_OTEL": "auto"}):
-        env = {"PATH": "/usr/bin:/bin", **settings, **case}
+        env = {"PATH": "/usr/bin:/bin", "FACTORY_PYTHON": sys.executable, **settings, **case}
         shown = subprocess.run(
             ["bash", "-c", f"source {HARNESS / 'run_context.sh'}; factory_otel_env; "
              "printf '%s|%s' \"${#FACTORY_OTEL_TMUX_ENV[@]}\" \"$FACTORY_OTEL_ENV_PREFIX\""],

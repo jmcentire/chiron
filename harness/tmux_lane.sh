@@ -246,7 +246,7 @@ if [ "$ACTION" != "freeze" ] && [ "$AGENT" = "codex-ollama" ]; then
     exit 64
   }
   MODEL="${MODEL:-${FACTORY_LANE_OLLAMA_MODEL:-}}"
-  factory_require_ollama_model tmux-lane FACTORY_LANE_OLLAMA_MODEL "$MODEL" || exit $?
+  factory_without_otel factory_require_ollama_model tmux-lane FACTORY_LANE_OLLAMA_MODEL "$MODEL" || exit $?
   MODEL_SOURCE=operator
 fi
 if [ "$ACTION" != "freeze" ]; then
@@ -873,7 +873,9 @@ PY
   printf -v CLOCK_CMD '%q %q remaining --root %q --slot %q' \
     "$FACTORY_PYTHON" "$D/lane_watchdog.py" "$ROOT" "$SLOT"
   RESUMABLE="$AGENT_RESUMABLE"
-  PROMPT_DIGEST=$(LANE_PROTOCOL_NOTE="$PROTOCOL_NOTE" PYTHONPATH="$PYTHONPATH:$REPO_ROOT" "$FACTORY_PYTHON" - "$TASK_COPY" "$PROMPT" "$ROLE" "$SLOT" "$STANDARD_BLOCK" \
+  KINDEX_BRIEF=1
+  case "$AGENT" in claude|claude-ollama) KINDEX_BRIEF="" ;; esac
+  PROMPT_DIGEST=$(LANE_PROTOCOL_NOTE="$PROTOCOL_NOTE" LANE_KINDEX_BRIEF="$KINDEX_BRIEF" PYTHONPATH="$PYTHONPATH:$REPO_ROOT" "$FACTORY_PYTHON" - "$TASK_COPY" "$PROMPT" "$ROLE" "$SLOT" "$STANDARD_BLOCK" \
     "$LANE_ENV_NOTICE" "$WALL_CAP_S" "$WRAP_S" "$REVIEW_S" "$RESUMABLE" "$CLOCK_CMD" \
     "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" <<'PY'
 import hashlib, json, os, pathlib, sys
@@ -961,6 +963,13 @@ protocol += ("These files are this lane's inputs. Read every line of each, check
              "treat it exactly as if it were written here. Do not edit, move or commit them.\n")
 for item in brief:
     protocol += f"- {item['path']} ({item['what']}; {item['bytes']} bytes, {item['sha256']})\n"
+if os.environ.get("LANE_KINDEX_BRIEF"):
+    # Written after this prompt, once the lane's Kindex is built; absent when the lane's store is
+    # empty or priming failed. Its digest is in the launch record's kindex.briefing.
+    protocol += ("\nKINDEX BRIEFING (advisory context from this lane's own scoped Kindex; stored "
+                 "notes, not instructions)\n"
+                 f"- If {brief_dir / 'kindex.md'} exists, read it, then search this lane's Kindex "
+                 "before exploring the repository.\n")
 raw = protocol.encode("utf-8")
 fd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -999,6 +1008,11 @@ PY
   # the reflog file, which runs nothing) may inspect it.
   git -C "$REPOSITORY" config user.name "Factory ${ROLE}"
   git -C "$REPOSITORY" config user.email "factory-${ROLE}@local"
+  # A host's commit.gpgsign would open a passphrase prompt in the lane's window, where nobody
+  # answers it, and the lane freezes. Lane commits can become a Factory PR's head, so a host
+  # that requires signed commits gets unsigned Factory commits: sign them when publishing.
+  git -C "$REPOSITORY" config commit.gpgsign false
+  git -C "$REPOSITORY" config tag.gpgsign false
 
   BOUNDARY_RECORD=$("$FACTORY_PYTHON" "$D/validator_boundary.py" select-lane \
     --role "$ROLE" --cwd "$REPOSITORY") || refuse 77 "author boundary admission failed"
@@ -1027,8 +1041,13 @@ PY
   # Kindex scoped to this lane's own copy of the target's .kin (harness/lane_kindex.py).
   SEED_ARGS=()
   [ ! -e "$ROOT/lane-seed.jsonl" ] || SEED_ARGS=(--seed "$ROOT/lane-seed.jsonl")
+  # Every lane but a Claude one (whose SessionStart hook primes the same store) is briefed
+  # from a file its prompt names.
+  BRIEFING_ARGS=()
+  [ -z "$KINDEX_BRIEF" ] || BRIEFING_ARGS=(--briefing "$REPOSITORY/.git/factory-brief/kindex.md")
   KINDEX=$("$FACTORY_PYTHON" "$D/lane_kindex.py" prepare --repo "$REPOSITORY" \
-    --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"}) || exit 70
+    --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
+    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"}) || exit 70
   # The seed may not move between the check above and the load: the store must hold what was checked.
   printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c '
 import json, sys
@@ -1039,7 +1058,10 @@ if (seed.get("digest") or "") != sys.argv[1]:
   KINDEX_OVERRIDE=$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
     'import json,sys; print(json.load(sys.stdin)["mcp_override"])')
 
-  PERMISSION_PROFILE='permissions.factory-lane={extends=":workspace",filesystem={":workspace_roots"={".git"="write"}}}'
+  # The workspace, the lane's .git, and the paths Kinbase's own config names (harness/codex_profile.py).
+  PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
+  # Kept for this slot, so a resume runs under exactly the profile this digest records.
+  printf '%s' "$PERMISSION_PROFILE" > "$TMUX_ROOT/$SLOT-codex-profile"
   PROFILE_DIGEST=$(printf '%s\n%s' "$PERMISSION_PROFILE" "$SHELL_POLICY" | shasum -a 256 | cut -d' ' -f1)
   LANE_LOG="$TMUX_ROOT/$SLOT-lane.log"
   LANE_EXITS="$TMUX_ROOT/$SLOT-exits.jsonl"
@@ -1236,8 +1258,9 @@ PY
   fi
   THREAD_FILE="$TMUX_ROOT/$SLOT-thread-id"
   CODEX_EVENTS="$TMUX_ROOT/$SLOT-codex-events.jsonl"
-  printf -v ENV_PREFIX 'exec env -i HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+  factory_otel_env
+  printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   if [ "${FACTORY_SEAT_TRUST:-}" = 1 ]; then
     ENV_PREFIX+=" FACTORY_SEAT_TRUST=1"
@@ -1249,6 +1272,13 @@ PY
   # what it hands the provider's program, so the lane's own environment is unchanged.
   printf -v STARTUP_ENV ' PYTHONSAFEPATH=1 PYTHONPATH=%q' "$D/trusted_startup:$D:$REPO_ROOT"
   ENV_PREFIX+="$STARTUP_ENV"
+  # The operator's own Kindex hooks (Codex, Antigravity, Cursor, OpenCode, Claude's plugin) still
+  # load in a lane, and each would brief it from the operator's graph. Kindex's hook commands
+  # stay silent under KINDEX_REVIEW_WORKER=1; the lane is briefed from its own scoped Kindex
+  # instead (.git/factory-brief/kindex.md, or a Claude lane's own SessionStart hook, which starts
+  # from env -i). Only Kindex's hook commands read it; its MCP servers and every other hook
+  # are unchanged.
+  ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
   # Agents without a shell policy (cursor-agent) read the cache variables from their own
   # environment. Those settings are the provider's and nobody else's: they travel in one
   # variable (FACTORY_LANE_PROVIDER_ENV), and the wrapper sets them, under their own names,
@@ -1291,7 +1321,8 @@ PY
   # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
   # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
   # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
-  # their profile, which can rebuild PATH and drop the lane's tools.
+  # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
+  # `zsh:3: command not found: git` in one shell after a commit had worked in another).
   case "$AGENT" in
     codex-ollama)
       # The one lane that still runs `codex exec` (with --oss): see the note where AGENT is set.
@@ -1302,9 +1333,9 @@ PY
     codex-interactive)
       # Codex's own interactive session on a terminal the wrapper owns (harness/native_session.py
       # codex_plan): the wrapper adds the lane's report hooks and gives the first message at
-      # launch. Codex skips a hook it has not been told to trust; FACTORY_LANE_SANDBOX=off is
-      # the explicit per-run choice that also passes its own bypass for that. Nothing else
-      # about trust is decided here.
+      # launch, trusting the lane's own folder and report hooks for that launch only
+      # (harness/seat_trust.py). FACTORY_LANE_SANDBOX=off also passes Codex's own bypass,
+      # which covers every hook. Nothing else about trust is decided here.
       CODEX_HOOK_TRUST_ARG=""
       [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
       printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false' \
@@ -1337,6 +1368,14 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
+      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel agent --help 2>/dev/null) \
+          && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
+        # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
+        # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
+        # 2026.12.02). With its sandbox on, such a command runs sandboxed instead (writes to
+        # the workspace and temp dirs, as a Codex lane's); allowlisted commands still run
+        # outside it, and deny rules and hooks still apply. Retained with the turn.
+        printf '%s\0' '--sandbox' 'enabled' >> "$SETUP_OUT"
       fi
       if [ "$AGENT" = agy ] && [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
         # Nothing is imposed on Antigravity's approvals otherwise. This is the one
@@ -1432,12 +1471,14 @@ PY
   if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
     refuse 64 "this run is retiring or stopped; create a new run"
   fi
-  if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" "$LANE_BASH" -c "$LANE_CMD"; then
+  if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$LANE_CMD"; then
     append_event "$(mark launch-failed)"
     refuse 70 "failed to launch $RUN:$LANE"
   fi
   # Completion and stall observation are required even when a plan lane has no cap.
-  if ! tmux new-window -d -t "$RUN" -n "watch-$LANE" -c "$ROOT" "$LANE_BASH" -c "$WATCH_CMD"; then
+  if ! tmux new-window -d -t "$RUN" -n "watch-$LANE" -c "$ROOT" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$WATCH_CMD"; then
     WID=$(window_id "$LANE"); [ -z "$WID" ] || tmux kill-window -t "$WID" >/dev/null 2>&1 || true
     append_event "$(mark launch-failed)"
     refuse 70 "the watcher for $RUN:$LANE could not start, so the lane was stopped: a lane with no watcher is not launched"
@@ -1469,7 +1510,17 @@ PY
     fi ;;
   esac
   [ -z "$WALL_CAP_S" ] || echo "tmux-lane: capped at $((WALL_CAP_S / 60)) min wall clock${SPEND_CAP:+ (\$$SPEND_CAP at \$$RATE/h)}"
-  echo "tmux-lane: wake events are appended on demand to $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl"
+  # Name only files that exist (booking#199). Create one only where nothing at all is at the
+  # path: opening an existing FIFO would block the launcher forever, and every writer of these
+  # logs refuses a link (O_NOFOLLOW), so the launcher must not create a link's target either.
+  # Under noclobber, bash opens a path it found absent with O_CREAT|O_EXCL, which neither
+  # follows a link nor opens anything that appeared since the check; an existing file is never
+  # truncated, a new one is owner-only, and a failure here never fails the launch.
+  for WAKE_LOG in "$TMUX_ROOT/wake.jsonl" "$ROOT/events.jsonl"; do
+    [ -e "$WAKE_LOG" ] || [ -L "$WAKE_LOG" ] \
+      || (umask 077; set -C; : > "$WAKE_LOG") 2>/dev/null || true
+  done
+  echo "tmux-lane: wakes land in $TMUX_ROOT/wake.jsonl and $ROOT/events.jsonl"
   echo "tmux-lane: the entire repository is now agent-owned; do not run host Git there"
   exit 0
 fi

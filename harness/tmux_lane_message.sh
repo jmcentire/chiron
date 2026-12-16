@@ -514,11 +514,32 @@ PY
   ) || exit $?
   if [ "$LANE" = "tester" ] && [ "$MESSAGE_KIND" = "progress-review" ]; then
     # The other direction of oracle independence (I3): a Tester review names requirements and
-    # observed behaviour, never the implementation. Refuse a diff or a source path outside tests.
-    if grep -E -q '^(diff --git|@@ |\+\+\+ |--- a/)|(^|[^A-Za-z0-9_./-])([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(py|ts|tsx|js|jsx|mjs|go|rs|rb|java|kt)($|[^A-Za-z0-9_])' \
-        < <(grep -v -E '(^|[^A-Za-z0-9_-])tests?/' "$FULL_TMP"); then
+    # observed behaviour, never the implementation. Refuse a diff or any source path the Tester
+    # does not own; each path is judged on its own, wherever the repository keeps its tests.
+    LEAKED=$("$FACTORY_PYTHON" - "$FULL_TMP" <<'PY'
+import posixpath, re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+TEST_DIRS = {"test", "tests", "__tests__", "__integration__", "spec"}
+TEST_NAME = re.compile(r"[^/]+[._](test|spec)\.[A-Za-z0-9]+|test_[^/]+\.py|conftest\.py")
+PATH = re.compile(r"(?<![A-Za-z0-9_.~-])((?:~?/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_][A-Za-z0-9_.-]*"
+                  r"\.(?:py|ts|tsx|js|jsx|mjs|go|rs|rb|java|kt))(?![A-Za-z0-9_])")
+def owned(path):
+    # Judge where the path lands: tests/../src/a.ts is src/a.ts.
+    path = posixpath.normpath(path)
+    return (bool(TEST_DIRS & set(path.split("/")[:-1]))
+            or TEST_NAME.fullmatch(path.rsplit("/", 1)[-1]) is not None)
+for line in text.splitlines():
+    if re.match(r"diff --git|@@ |\+\+\+ |--- a/", line):
+        print(line[:120]); break
+    leaked = next((m.group(1) for m in PATH.finditer(line) if not owned(m.group(1))), None)
+    if leaked:
+        print(leaked[:120]); break
+PY
+    ) || exit $?
+    if [ -n "$LEAKED" ]; then
       echo "lane-message: implementation-leak refusal: a Tester review names implementation source or a diff." >&2
       echo "Name the requirement and the behaviour observed from the product's outputs, never its code." >&2
+      printf 'Matched: %s\n' "$LEAKED" >&2
       exit 77
     fi
   fi
@@ -613,6 +634,20 @@ deliver_hosted() {
     75:*'"state": "busy"'*)
       # Not given at all: the session could not take it now, for the reason it printed.
       echo "lane-message: $RUN:$SLOT is busy (its reason is in the line above) and was NOT given $MESSAGE_ID, which stays planned. Run this command again later: the same id is never given twice" >&2
+      exit 75 ;;
+  esac
+  case "$DELIVERY_RC:$DELIVERY_STATE" in
+    75:*'"state": "queued"'*'"waiting_on":'*)
+      # Accepted and not typed: the lane's pane shows a host dialog, which typed input would answer.
+      echo "lane-message: $MESSAGE_ID is accepted for $RUN:$SLOT but NOT typed: the lane's pane shows a host dialog (a permission, trust or hook prompt) that keys would answer. It is typed by itself once the lane watchdog sees the dialog closed; do not resend it. Someone at the run must answer the dialog in the lane's window. Its state: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
+      exit 75 ;;
+    75:*'"state": "unknown"'*'"unreported": true'*|75:*'"unreported": true'*'"state": "unknown"'*)
+      # Typed and entered; the program, which reports a message as soon as it takes it, never did.
+      echo "lane-message: $MESSAGE_ID was typed and entered into $RUN:$SLOT, but its program, which reports a message as soon as it takes one (even into its follow-up queue), never reported it, so it most likely never took it; its text may still sit unsent in the lane's input. It is NOT recorded as delivered and is never typed again; later messages to this lane are accepted again. If the session does report it later, its state becomes observed. Read its state before sending its content again as a new message: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
+      exit 75 ;;
+    75:*'"state": "unknown"'*'"dialog_seen":'*|75:*'"dialog_seen":'*'"state": "unknown"'*)
+      # Typed while a host dialog held the lane's pane, which then closed with no report of it.
+      echo "lane-message: $MESSAGE_ID was typed into $RUN:$SLOT while its pane showed a host dialog; the dialog closed and a turn has ended since without the session reporting it, so the dialog most likely took it. It is NOT recorded as delivered and is never typed again; later messages to this lane are accepted again. If the session does report it later, its state becomes observed. Read its state before sending its content again as a new message: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
       exit 75 ;;
   esac
   if [ "$DELIVERY_RC" != 0 ]; then
@@ -811,7 +846,13 @@ if [ "$PANE_DEAD" = "0" ]; then
   echo "lane-message: queued $MESSAGE_ID to $RUN:$SLOT, NOT delivered: it reaches the lane at its next turn boundary, with no receipt"
   exit 0
 elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
-  PERMISSION_PROFILE='permissions.factory-lane={extends=":workspace",filesystem={":workspace_roots"={".git"="write"}}}'
+  # The profile the launch recorded (workspace, the lane's .git, Kinbase's own paths); a lane
+  # launched before it was kept gets it built now.
+  if [ -f "$TMUX_ROOT/$SLOT-codex-profile" ]; then
+    PERMISSION_PROFILE=$(cat "$TMUX_ROOT/$SLOT-codex-profile")
+  else
+    PERMISSION_PROFILE=$("$FACTORY_PYTHON" "$D/codex_profile.py") || exit 70
+  fi
   # The resumed turn's commands get the same dependency cache and runtime as the launch
   # (dogfood #31/#61), re-validated: a store made writable since launch is refused.
   exec 4< <("$FACTORY_PYTHON" "$D/lane_agent.py" environment --path "$SAFE_PATH" \
@@ -828,8 +869,9 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # The resumed lane gets the same scoped Kindex it launched with (launches before 0.8.8 had none).
   KINDEX_C=""
   [ -z "$KINDEX_OVERRIDE" ] || printf -v KINDEX_C -- '-c %q' "$KINDEX_OVERRIDE"
-  printf -v ENV_PREFIX 'exec env -i HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+  factory_otel_env
+  printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   if [ "${FACTORY_SEAT_TRUST:-}" = 1 ]; then
     ENV_PREFIX+=" FACTORY_SEAT_TRUST=1"
@@ -839,6 +881,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # helper of this script does, and the wrapper keeps both variables from the provider.
   printf -v STARTUP_ENV ' PYTHONSAFEPATH=1 PYTHONPATH=%q' "$D/trusted_startup:$D:$REPO_ROOT"
   ENV_PREFIX+="$STARTUP_ENV"
+  # As at launch (tmux_lane.sh): the operator's Kindex hooks stay silent in a resumed lane too.
+  ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
   # The launch's cache settings, carried in one variable for the provider's program alone
   # (as at launch): none of them is set under its own name on a trusted program.
   ENV_PREFIX+="${LANE_ENV_ASSIGN:+ $LANE_ENV_ASSIGN}"
@@ -1014,10 +1058,12 @@ PY
   refuse_retiring_run
   # No live turn: resume the retained thread, in a fresh window when the lane's was closed.
   if [ "$PANE_DEAD" = "missing" ]; then
-    tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
+    tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$RESUME_CMD"
     tmux set-option -w -t "$RUN:$WINDOW" remain-on-exit on >/dev/null 2>&1 || true
   else
-    tmux respawn-pane -k -t "$RUN:$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
+    tmux respawn-pane -k -t "$RUN:$WINDOW" -c "$REPOSITORY" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$RESUME_CMD"
   fi
   # Match first launch: only an explicitly capped lane needs the spend/qualification watcher.
   # Ordinary plan-funded work must not gain automatic pauses merely by receiving a message.
@@ -1027,7 +1073,8 @@ PY
   if [ -n "$WALL_CAP_S" ] || [ "$HOSTED_RESUME" = 1 ]; then
     WATCH_WID=$(window_id "watch-$WINDOW")
     [ -z "$WATCH_WID" ] || tmux kill-window -t "$WATCH_WID" >/dev/null 2>&1 || true
-    tmux new-window -d -t "$RUN" -n "watch-$WINDOW" -c "$ROOT" "$LANE_BASH" -c "$WATCH_CMD" || {
+    tmux new-window -d -t "$RUN" -n "watch-$WINDOW" -c "$ROOT" \
+      ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$WATCH_CMD" || {
       WID=$(window_id "$WINDOW"); [ -z "$WID" ] || tmux send-keys -t "$WID" C-c >/dev/null 2>&1 || true
       echo "lane-message: the watcher for $RUN:$WINDOW could not start; the resumed turn was interrupted" >&2
       exit 70

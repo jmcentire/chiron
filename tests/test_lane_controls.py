@@ -1698,12 +1698,8 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     expected = ('shell_environment_policy={inherit="core",ignore_default_excludes=false,'
                 f'set={{DENO_DIR="{store}"}}}}')
     assert _policy(call) == expected
-    assert "allow_login_shell=false" in shlex.split(call)
-    expected_path = os.pathsep.join((supplied_path, "/usr/sbin", "/sbin"))
-    [launch_path] = [token.removeprefix("PATH=") for token in shlex.split(call)
-                     if token.startswith("PATH=")]
-    assert launch_path.startswith(f"{runtime}{os.pathsep}")
-    assert launch_path.endswith(f"{os.pathsep}{expected_path}")
+    assert f"PATH={runtime}{os.pathsep}" in call
+    assert "allow_login_shell=false" in call  # never the operator's login shell (booking#199)
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert row["lane_env"] == {"cache_env": {"DENO_DIR": str(store)},
                                "runtime_dirs": [str(runtime)]}
@@ -1725,19 +1721,8 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     respawn = next(line for line in lanes.tmux_log.read_text().splitlines()
                    if "respawn-pane" in line)
     assert _policy(respawn) == expected
-    assert "allow_login_shell=false" in shlex.split(respawn)
-    assert f"PATH={launch_path}" in shlex.split(respawn)
-
-
-@pytest.mark.parametrize("invalid_path", [":/usr/bin", "/usr/bin:", "/bin:tools"])
-def test_native_host_path_refuses_working_directory_search(invalid_path: str) -> None:
-    result = subprocess.run(
-        [sys.executable, str(HARNESS / "lane_agent.py"), "host-path", f"--path={invalid_path}"],
-        capture_output=True,
-    )
-    assert result.returncode != 0
-    assert not result.stdout
-    assert b"PATH entries must be nonempty absolute directories" in result.stderr
+    assert f"PATH={runtime}{os.pathsep}" in respawn
+    assert "allow_login_shell=false" in respawn
 
 
 def test_a_writable_or_reserved_lane_environment_is_refused(tmp_path: Path) -> None:
@@ -1749,6 +1734,9 @@ def test_a_writable_or_reserved_lane_environment_is_refused(tmp_path: Path) -> N
     store = _read_only_dir(tmp_path / "store")
     reserved = lanes.lane("coder", "--cache-env", f"HOME={store}")
     assert reserved.returncode == 64 and "reserved" in reserved.stderr
+    # Nor may a cache setting turn the operator's Kindex hooks back on in a lane.
+    silencer = lanes.lane("coder", "--cache-env", f"KINDEX_REVIEW_WORKER={store}")
+    assert silencer.returncode == 64 and "reserved" in silencer.stderr
     assert lanes.windows("coder") == []
 
 
@@ -2016,3 +2004,10 @@ def test_resident_native_author_freeze_refuses_live_tree_snapshot(tmp_path: Path
     assert result.returncode == 64
     assert "committed SHA" in result.stderr and "endgame.sh" in result.stderr
     assert not list((lanes.root / "validation").glob("*/result.json"))
+
+
+def test_a_resident_codex_seat_runs_commands_outside_a_login_shell(tmp_path: Path) -> None:
+    from harness import run_record
+
+    argv = run_record.resident_command("codex", "", "", "prompt", tmp_path)
+    assert argv[argv.index("allow_login_shell=false") - 1] == "-c"

@@ -9,16 +9,19 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import errno
 import importlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -282,6 +285,8 @@ def _candidate_directory(result_root: Path) -> Iterator[Path]:
 def _run_command(command: list[str], candidate: Path, result_root: Path,
                  timeout: float | None, result: dict[str, Any]) -> int:
     env = {name: os.environ[name] for name in ("PATH", "LANG", "TMPDIR") if name in os.environ}
+    if operator_path := os.environ.get("FACTORY_OPERATOR_PATH"):
+        env["PATH"] = os.pathsep.join(part for part in (env.get("PATH"), operator_path) if part)
     env.update(HOME=str(result_root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     with (result_root / "output.log").open("xb") as stream:
         try:
@@ -298,14 +303,17 @@ def _run_command(command: list[str], candidate: Path, result_root: Path,
                 code = child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 # This group was created for this exact test command; no name-based cleanup.
-                os.killpg(child.pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
                 code = 124
                 result["error"] = "test command timed out"
             result["command_exit_code"] = child.returncode
         except OSError as error:
-            code = 127
-            result["error"] = str(error)
+            code = (126 if isinstance(error, PermissionError) or error.errno == errno.ENOEXEC
+                    else 127)
+            result["error"] = (f"the check command could not be launched ({error}); "
+                               "this is not a test result")
     return code
 
 
@@ -394,7 +402,21 @@ def validate(
                     "pointer file(s) remain. Supply a complete local store with --lfs-objects."
                 )
             code = _run_command(command, candidate, result_root, timeout, result)
-            status = "tests-passed" if code == 0 else "tests-failed"
+            missing_tool = (make_missing_tool(result_root / "output.log")
+                            if code not in (0, 124, 126, 127) else None)
+            if missing_tool is not None:
+                result["make_exit_code"] = code
+                result["error"] = (
+                    f"make stopped because it could not find `{missing_tool}`; "
+                    "this is not a test result (see output.log)"
+                )
+                code = 127
+            if code in (126, 127) and "error" not in result:
+                missing = "found" if code == 127 else "executed"
+                result["error"] = (
+                    f"exit {code}: a command could not be {missing}; this is not a test result"
+                )
+            status = validation_status(code, result.get("error") == "test command timed out")
     except (ValueError, OSError, RuntimeError) as error:
         code = 70
         status = ("validation-unavailable" if isinstance(error, BaseUnavailable)
@@ -407,6 +429,67 @@ def validate(
     )
     retain_result(root, result_root, result)
     return code, result_root
+
+
+#: make's own report of a program it could not start, for a bare program name (one with a path
+#: is a file of the candidate's, a failed check like any other).
+_MAKE_MISSING = re.compile(
+    r"^make(?:\[\d+\])?: ([A-Za-z0-9_.+-]+): (?:No such file or directory|Command not found)$")
+#: The shell's, for a recipe make ran through it (`cd x && deno test`): only with make's Error 127.
+_SHELL_MISSING = re.compile(
+    r"^(?:/bin/)?(?:ba|da|z)?sh: (?:line \d+: |\d+: )?([A-Za-z0-9_.+-]+): (?:command )?not found$")
+_MAKE_ERROR = re.compile(r"^make(?:\[\d+\])?: \*\*\* .*Error (\d+)$")
+_MAKE_LEAVING = re.compile(r"^make(?:\[\d+\])?: Leaving directory ")
+
+
+def make_missing_tool(log: Path, keep: int = 200) -> str | None:
+    """The program make stopped on because it could not find it, or None.
+
+    Only when that alone is why make stopped: its report is followed by nothing but make's
+    own closing lines (that job's error, a recursive make's parents reporting Error 2, and
+    "Leaving directory"), and no other job's error appears anywhere in the log (a parallel
+    make's earlier failure, "Waiting for unfinished jobs"), however much output follows it.
+    The whole log is read line by line; only its last ``keep`` lines are held. A check that
+    failed and then went on to a missing program is a failed check, and stays one."""
+    tail: deque[str] = deque(maxlen=keep)
+    make_errors = 0
+    try:
+        with log.open("rb") as stream:
+            for raw in stream:
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line.strip():
+                    continue
+                if "Waiting for unfinished jobs" in line:
+                    return None
+                make_errors += bool(_MAKE_ERROR.match(line))
+                tail.append(line)
+    except OSError:
+        return None
+    lines = list(tail)
+    end, errors = len(lines), list[int]()
+    while end and (_MAKE_ERROR.match(lines[end - 1]) or _MAKE_LEAVING.match(lines[end - 1])):
+        stopped = _MAKE_ERROR.match(lines[end - 1])
+        if stopped:
+            errors.insert(0, int(stopped.group(1)))
+        end -= 1
+    # Every make error in the whole log is one of the closing ones: no other job failed.
+    if (not end or not errors or any(code != 2 for code in errors[1:])
+            or make_errors != len(errors)):
+        return None
+    found = _MAKE_MISSING.match(lines[end - 1])
+    if found is None and errors[0] == 127:
+        found = _SHELL_MISSING.match(lines[end - 1])
+    return found.group(1) if found else None
+
+
+def validation_status(code: int, timed_out: bool = False) -> str:
+    """A missing tool or a timeout is not a test failure: name each, so the Validator acts on
+    the cause."""
+    if code == 0:
+        return "tests-passed"
+    if timed_out:
+        return "tests-timed-out"
+    return {126: "command-not-executable", 127: "command-not-found"}.get(code, "tests-failed")
 
 
 def main() -> int:
@@ -442,7 +525,8 @@ def main() -> int:
                 disposable_candidate=args.disposable_candidate,
             )
         evidence = json.loads((result / "result.json").read_text())
-        print(f"{'PASS' if code == 0 else 'FAIL'}: checks only; "
+        print(f"{'PASS' if code == 0 else 'FAIL'}: {evidence['status']} "
+              f"(exit {evidence['exit_code']}); checks only; "
               f"product acceptance not evaluated; {result}/result.json", flush=True)
         if "candidate" in evidence:
             candidate = evidence["candidate"]

@@ -16,20 +16,101 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory validator-context` (in a seat, `run_record.py validator-context`) gives a resumed
+  Validator a bounded exact-candidate index of retained mechanical validation and raw
+  evidence references, without changing its native conversation, permissions, or acceptance
+  decision. It refuses when GitHub shows another head for the tracked PR (read before and
+  after indexing), a journal row is damaged, or an indexed output log is missing or not a
+  regular file (only an attempt that ended before its check ran has none), and it covers the
+  Validator's blocking events and the Orchestrator's inbox.
+- `factory resume RUN --seat orchestrator` starts only the Orchestrator again, in the run's
+  live session, when it has ended while lanes still work. A plain `factory resume` still
+  refuses a live session.
 - A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
+- Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
+  by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
+  for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
 
 ### Fixed
 
-- Start coordinator seats through owner-only launcher files so long operator PATHs fit tmux. GitHub credentials remain out of the launcher files.
-
+- Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
+  its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
+  someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
+  launched trusting its own folder and its own report hooks, pinned to their hashes, with
+  launch options only: the operator's Codex configuration is not written. A clone that ships
+  Codex files of its own is not trusted this way, since a trusted folder loads them. A lane whose
+  session never reported a turn is no longer stopped on a guess either: it is kept and the
+  Validator is told once (`lane-unreported`).
+- The Validator is told when the Orchestrator ends before the run finishes
+  (`FACTORY_SEAT_EXITED`) or waits at its agent's own dialog (`FACTORY_SEAT_DIALOG`), with
+  the command that starts it again. Nothing read the Orchestrator's window or exit record
+  before, so a kickoff Validator never heard of either. Nothing is told once the Validator
+  has stopped its inbox, when an Antigravity Orchestrator leaves by design.
+- `factory run` no longer fails with a bare `command too long` when the operator's PATH is
+  long. tmux takes a command of at most ~16 KB, and each coordinator seat put its whole
+  environment (PATH above all), prompt and settings into one. Each seat now starts from an
+  owner-only launcher file made for that start attempt; GitHub credentials stay on the short
+  tmux command and never reach the disk.
+- A Validator review to the Tester may name the Tester's own files wherever the repository keeps
+  them: any path under `test/`, `tests/`, `__tests__/`, `__integration__/` or `spec/`, or a
+  test-named file (`x.test.ts`, `x_test.go`, `user_spec.rb`, `test_x.py`, `conftest.py`). Each
+  path is judged on its own, so a test path no longer lets an implementation path on the same
+  line through, and multi-dot names like `user.service.ts` are checked. Diff lines are still
+  always refused, and a refusal says what matched.
+- The Coder oracle-leak filter no longer refuses ordinary SQL and code (`::uuid`, `::text`,
+  `std::fs`, `Foo::Bar`): `::` counts only after a test file name or a pytest `Test` class.
+  A refusal names the text that matched.
+- An endgame check that `make` stopped because it could not find a program
+  (`make: deno: No such file or directory`, or the shell's `not found` with Error 127) is
+  `command-not-found`, not `tests-failed` against a candidate nothing checked. A check that
+  failed first, a parallel job's failure, or a missing file path stays `tests-failed`.
+- A kickoff run whose tmux session goes away (every seat and lane stopped at once) now tells its
+  Validator: the run's watcher, which lives outside tmux, writes `FACTORY_RUN_STOPPED` with the
+  `factory resume` command to the Validator's inbox. Before, it exited silently, and a Validator
+  waiting on lane messages could sit for over an hour while nothing ran.
+- A Validator nothing wakes (the kickoff conversation, or a Codex or Antigravity seat) is told
+  the exact command that waits for what wakes a Claude Validator seat: `dispatcher.py --observe
+  --inbox validator --until-inbox-stopped`. It returns as soon as a message reaches the
+  Validator's inbox or a lane exits, even one from before the wait started, and may run in the
+  background for up to an hour. Before, the Validator improvised its own watch, and a lane's
+  question could sit unanswered for many minutes. A Claude Code Validator seat is woken as before.
+- A Cursor lane message Cursor never reported taking no longer blocks the lane: after 60 s
+  with a clear watchdog check it is released, never typed again (#178).
+- `factory resume` restarts a run whose own Validator seat exited before acceptance (a crash or
+  a killed tmux server) instead of refusing it as retired; the earlier stop record is kept.
 - Codex lanes and resident Codex seats run commands outside a login shell
   (`allow_login_shell=false`), so the operator's shell profile can no longer drop the lane's
   tools from PATH (`command not found: git`).
 - On macOS, Factory retries process observation with the system `ps` when the `ps` on PATH
   reports a missing entitlement for CPU time (TOOL-1306).
+- A lane's `FACTORY_QUESTION` reaches both the Orchestrator and the Validator, each once: a
+  question the lane asks again after an answer is told again, an answered question still on
+  screen after the lane resumes is not, a question not yet recorded or told to both seats is
+  retried at every watcher check until it is (only to the seat not yet told), and the answer
+  command names the lane's slot (for example `tester-b.r3`), so it reaches a lane launched
+  with `--round`. A question is read from the screen only for Cursor and agy lanes, whose stop
+  reports carry no text, and there whole, however the agent wraps it.
+- A lane stopped at its agent's own dialog is told to the Orchestrator and the Validator once
+  the same dialog shows on two consecutive checks, without waiting out the stall window. The
+  notice says a person at the run must answer it and, where the launcher has a setting that
+  keeps the lane's next round from showing it (`FACTORY_LANE_SANDBOX`, `FACTORY_SEAT_TRUST=1`),
+  how that round is launched (`--round`, `--replace-session`). A dialog whose text the agent
+  wraps on an 80-column lane pane is still detected, and Codex's hook review only by its
+  heading and option row, never by prose.
+- A lane launch creates the `wake.jsonl` and `events.jsonl` logs it names, owner-only and only
+  where nothing is at the path, so an existing file is never truncated and a link or FIFO there
+  can neither be written through nor hang the launch.
+- Factory never opens a signing passphrase prompt for its own commits: lane repositories,
+  harness projections and the run clone made by `run-checkout.sh start` (where the Validator
+  commits and merges) set `commit.gpgsign` and `tag.gpgsign` to false, so Factory's own
+  commits, run clone included, are unsigned; sign them when publishing if the host requires it.
+- Candidate validation no longer records a command that could not be found or executed
+  (exit 127/126) as a test failure: it reports `command-not-found` or `command-not-executable`
+  without guessing the cause, and a failure of Factory's own setup before the check command
+  starts is `validation-unavailable` (exit 70).
 
 ## [0.8.31] - 2026-11-18
 

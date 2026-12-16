@@ -10,7 +10,9 @@ and how to read the final message, session id and cost back out of its output.
 Claude Code is never a headless turn (founder, 2026-11-13). Its entry builds the arguments of
 the operator's own interactive session, which ``native_session.py`` hosts on a terminal: no
 print mode, no API key, and nothing that replaces or discards the operator's settings, hooks,
-plugins or MCP servers. The lane's scoped Kindex is added beside them.
+plugins or MCP servers. The lane's scoped Kindex is added beside them. One exception: a Claude
+lane disables the operator's Kindex plugin, whose session-start prime reads the operator's own
+graph, and is primed from its scoped Kindex instead.
 
 Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 ``tmux_lane_message.sh``) ask the registry instead of carrying per-vendor branches, and a new
@@ -44,6 +46,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -52,6 +55,7 @@ from pathlib import Path
 _HARNESS_ROOT = str(Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import native_session  # noqa: E402
 import signet_hooks  # noqa: E402
 
 BILLINGS = ("plan", "metered")
@@ -827,14 +831,13 @@ HARNESSES: Mapping[str, Harness] = {
         memory="beside-operator", dialect="codex",
         native_blocker=_BLOCKERS["codex-interactive"],
         start_requires=(
-            "Codex asks its own folder-trust question in the lane's window for a clone it "
-            "has not been told to trust, and says it saves the answer; the Factory does not "
-            "answer it. Codex also skips this lane's report hooks (the clone's "
-            ".codex/hooks.json) until they are trusted: review them with Codex's /hooks in "
-            "the lane's window, or launch with FACTORY_LANE_SANDBOX=off, which is the "
-            "explicit per-run choice that passes Codex's own "
-            "--dangerously-bypass-hook-trust beside its approval and sandbox bypass. "
-            "Without one of those the lane works but reports nothing and stays `starting`.")),
+            "The lane is launched trusting its own folder and its own report hooks (the "
+            "clone's .codex/hooks.json, at their hashes) through Codex's -c options; Codex's "
+            "configuration is not written (seat_trust.codex_launch_args). If Codex cannot list "
+            "the hooks, or the clone ships Codex files of its own, the lane starts as before "
+            "(or with the trust FACTORY_SEAT_TRUST=1 writes): Codex asks its folder-trust "
+            "question in the lane's window and skips the hooks, and the lane works but reports "
+            "nothing and stays `starting`.")),
     # Hosted through the provider's own session server (protocol_host). Restartable by a
     # lane message, never stopped and continued by the watcher.
     "agy": Antigravity(
@@ -889,7 +892,12 @@ HARNESSES: Mapping[str, Harness] = {
             "The Factory adds two project rules in the clone's .cursor/cli.json: "
             f"`Mcp({CURSOR_LANE_SERVER}:*)` for the lane's own Kindex and `Shell(*)`, so shell "
             "commands run without a question each; your own deny rules and Signet's hooks "
-            "still apply, and no --force or --approve-mcps is passed. Before launch the Factory "
+            "still apply, and no --force or --approve-mcps is passed. Cursor's allowlist never "
+            "approves a redirect to a path it cannot resolve (`> \"$d/x\"`), so where the CLI "
+            "has --sandbox the lane also gets `--sandbox enabled`: such a command runs in "
+            "Cursor's sandbox instead of asking, and allowlisted ones still run outside it "
+            "(FACTORY_LANE_SANDBOX=off passes `--sandbox disabled` instead). "
+            "Before launch the Factory "
             f"runs `agent mcp enable {CURSOR_LANE_SERVER}` in the clone, approving that one "
             "server for this workspace only; if that fails and Cursor asks, answer it in the "
             "lane's window. "
@@ -951,23 +959,53 @@ def prepare_lane(name: str, *, billing: str, home: Path, model: str,
              or environ.get("FACTORY_AUTHOR_CUSTODY_CONFIG")
              or environ.get("FACTORY_AUTHOR_CUSTODY_DIGEST")) and not guard_path):
         raise ValueError("required Signet hook contract and digest are missing")
+    lane_kindex = _claude_lane_kindex_settings(server) if chosen.dialect == "claude" else None
     if guard_path:
         settings = signet_hooks.configuration(name, Path(guard_path), guard_digest,
                                              Path(sys.executable),
             author_config=environ.get("FACTORY_AUTHOR_CUSTODY_CONFIG"),
             author_digest=environ.get("FACTORY_AUTHOR_CUSTODY_DIGEST"))
         if name == "claude":
+            settings = native_session.merge_settings(settings, lane_kindex or {})
             filename = _write(home / "signet-settings.json", json.dumps(settings))
             setup = LaneSetup(env=setup.env, argv=(*setup.argv, "--settings", str(filename)))
+            lane_kindex = None
         elif name == "cursor-agent":
             # Joined to the lane's project hook file by the wrapper, beside the operator's.
             _write(home / "cursor-hooks.json", json.dumps(settings))
         else:
             raise ValueError("required Signet client adapter is not qualified")
+    if lane_kindex:
+        filename = _write(home / "kindex-settings.json", json.dumps(lane_kindex))
+        setup = LaneSetup(env=setup.env, argv=(*setup.argv, "--settings", str(filename)))
     values = {variable: environ[variable] for variable in admitted if environ.get(variable)}
     values.update(setup.env)
     write_env_file(env_file, values)
     return setup
+
+
+#: The operator's Kindex plugin under both names Kindex installs it as: its marketplace
+#: (wandercom/kindex) and the packaged skills-dir plugin (kindex.claude_install).
+KINDEX_PLUGINS = ("kindex@kindex", "kindex@skills-dir")
+
+
+def _claude_lane_kindex_settings(server: Mapping[str, object] | None) -> dict[str, object]:
+    """A Claude lane keeps the operator's plugins except Kindex's, whose hooks prime from the
+    operator's own graph: that would hand one author notes the other lane or the operator
+    wrote. The lane is primed at start from its own scoped Kindex instead."""
+
+    settings: dict[str, object] = {"enabledPlugins": dict.fromkeys(KINDEX_PLUGINS, False)}
+    if server is None:
+        return settings
+    command, _args, env = _server(server)
+    kin = Path(command).with_name("kin")
+    if not kin.is_file():
+        return settings
+    prime = shlex.join(["env", "-i", *(f"{key}={value}" for key, value in sorted(env.items())),
+                        str(kin), "prime", "--for", "hook"])
+    settings["hooks"] = {"SessionStart": [
+        {"matcher": "", "hooks": [{"type": "command", "command": prime, "timeout": 30}]}]}
+    return settings
 
 
 def prepare_seat(name: str, *, billing: str, model: str, env_file: Path,

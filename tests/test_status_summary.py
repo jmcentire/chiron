@@ -1,4 +1,4 @@
-"""``status --summary`` provides a compact human-readable view."""
+"""``status --summary`` is a few readable lines (booking#199: the JSON dump was unreadable)."""
 from __future__ import annotations
 
 import json

@@ -223,7 +223,8 @@ def _importable_export(source: pathlib.Path, scratch: pathlib.Path) -> pathlib.P
 
 
 def prepare(
-    repo: pathlib.Path, home: pathlib.Path, seed: pathlib.Path | None = None
+    repo: pathlib.Path, home: pathlib.Path, seed: pathlib.Path | None = None,
+    briefing: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if repo.is_symlink():
         raise _refuse(f"lane repository must not be a symlink: {repo}")
@@ -281,7 +282,7 @@ def prepare(
 
     source = next((repo / ".kin" / name for name in KNOWLEDGE_EXPORTS
                    if (repo / ".kin" / name).is_file()), None)
-    imported = 0
+    imported = seed_imported = kinbase_imported = 0
     kinbase = None
     seeded = None if seed is None else {"path": str(seed.resolve()), "digest": _sha256(seed),
                                         "imported": 0}
@@ -297,16 +298,18 @@ def prepare(
             # tests.
             if seed is not None and seeded is not None:
                 tagged = _tagged_seed(seed, home / "lane-seed.tagged.jsonl")
-                seeded["imported"] = created(
+                seed_imported = created(
                     load(["import", str(tagged), "--project-path", str(repo)], seed)
                 )
+                seeded["imported"] = seed_imported
                 seeded["tag"] = SEED_TAG
             events = repo / ".kin" / "events"
             if events.is_dir() and not events.is_symlink():
                 synced = json.loads(load(["kinbase", "sync", "--repo", str(repo),
                                           "--project-path", str(repo), "--mode", "raw",
                                           "--json"], events))
-                kinbase = {"events": str(events), "imported": synced.get("imported", 0),
+                kinbase_imported = int(synced.get("imported", 0))
+                kinbase = {"events": str(events), "imported": kinbase_imported,
                            "quarantined": synced.get("quarantined", 0),
                            "reads": "frozen-at-launch", "writes": "unavailable"}
         discovered = _discover(command, environment, repo)
@@ -317,6 +320,12 @@ def prepare(
             shutil.rmtree(local, ignore_errors=True)
         raise
     marker.write_text(str(repo) + "\n", encoding="utf-8")
+    # An empty store has nothing to brief, and priming it would only create the store. A
+    # relaunch keeps its store, so it re-primes exactly when its first launch had a briefing.
+    briefed = None
+    if briefing is not None and (
+            imported + seed_imported + kinbase_imported if not relaunch else briefing.is_file()):
+        briefed = _brief(kin, environment, repo, briefing)
     scope = discovered["scope"]
     assert isinstance(scope, dict)
 
@@ -343,10 +352,39 @@ def prepare(
         "seed": seeded,
         "kinbase": kinbase,
         "mcp_override": override,
+        "briefing": briefed,
         # The same server as data, for a harness configured by file rather than by -c override
         # (harness/agents.py lane_setup).
         "mcp_server": {"command": command[0], "args": command[1:], "env": dict(environment)},
     }
+
+
+def _brief(kin: pathlib.Path, environment: dict[str, str], repo: pathlib.Path,
+           target: pathlib.Path) -> dict[str, object]:
+    """The lane's session briefing, `kin prime` of its own store, written for its prompt to name.
+    A briefing is advice: when priming fails the lane starts without one (no stale file is left)
+    and the record says why."""
+    if target.parent.is_symlink() or not target.parent.is_dir():
+        raise _refuse(f"briefing destination is aliased or missing: {target}")
+    target.unlink(missing_ok=True)  # never leave an older briefing readable
+    try:
+        done = subprocess.run([str(kin), "prime"], env=environment, cwd=repo,
+                              capture_output=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"path": None, "error": f"kin prime failed: {error}"[:500]}
+    body = done.stdout
+    if done.returncode != 0 or not body.strip():
+        reason = done.stderr.decode("utf-8", "replace").strip() or "empty briefing"
+        return {"path": None, "error": reason[:500]}
+    # A fresh 0600 file renamed into place: no inherited mode, no write through a link.
+    temporary = target.with_name(f".{target.name}.{os.getpid()}")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(body)
+    os.replace(temporary, target)
+    return {"path": str(target), "bytes": len(body),
+            "sha256": "sha256:" + hashlib.sha256(body).hexdigest()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -356,9 +394,11 @@ def main(argv: list[str] | None = None) -> int:
     prep.add_argument("--repo", required=True, help="the lane's own repository copy")
     prep.add_argument("--home", required=True, help="the lane's private Kindex home")
     prep.add_argument("--seed", help="the run's shared seed (node JSONL), same for both lanes")
+    prep.add_argument("--briefing", help="where to write the lane's Kindex briefing")
     arguments = parser.parse_args(argv)
     record = prepare(pathlib.Path(arguments.repo), pathlib.Path(arguments.home),
-                     pathlib.Path(arguments.seed) if arguments.seed else None)
+                     pathlib.Path(arguments.seed) if arguments.seed else None,
+                     pathlib.Path(arguments.briefing) if arguments.briefing else None)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 

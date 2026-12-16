@@ -209,3 +209,45 @@ def test_cli_prints_one_json_record(tmp_path: Path, kindex: Callable[..., Path],
     lane = _lane(tmp_path, "coder")
     assert lane_kindex.main(["prepare", "--repo", str(lane), "--home", str(tmp_path / "h")]) == 0
     assert json.loads(capsys.readouterr().out)["schema_version"] == "factory-lane-kindex/2"
+
+
+def test_a_briefing_is_primed_from_the_lanes_own_store_and_only_when_asked(
+        tmp_path: Path, kindex: Callable[..., Path]) -> None:
+    log = kindex()
+    lane, home = _lane(tmp_path, "coder"), tmp_path / "home"
+    (lane / ".git" / "factory-brief").mkdir(parents=True)
+    briefing = lane / ".git" / "factory-brief" / "kindex.md"
+    record = lane_kindex.prepare(lane, home, None, briefing)
+    prime = [line for line in log.read_text().splitlines() if line.startswith("prime|")]
+    # The lane's own store, never the operator's.
+    assert prime == [f"prime|{home.resolve()}|{lane.resolve()}"]
+    assert briefing.read_text() == "Import complete: 3 created, 0 updated\n"
+    assert briefing.stat().st_mode & 0o777 == 0o600
+    assert record["briefing"]["path"] == str(briefing) and record["briefing"]["bytes"] > 0
+
+    other = _lane(tmp_path, "tester")
+    assert lane_kindex.prepare(other, tmp_path / "home2")["briefing"] is None
+    empty = _lane(tmp_path, "empty", kin=False)
+    (empty / ".git" / "factory-brief").mkdir(parents=True)
+    assert lane_kindex.prepare(empty, tmp_path / "home3", None,
+                               empty / ".git" / "factory-brief" / "kindex.md")["briefing"] is None
+    assert [c for c in _calls(log) if c.startswith("prime")] == ["prime"]
+
+
+def test_a_failed_or_skipped_briefing_leaves_no_stale_file_and_never_stops_the_launch(
+        tmp_path: Path, kindex: Callable[..., Path]) -> None:
+    log = kindex()
+    kin = log.parent / "kin"
+    kin.write_text(kin.read_text().replace(
+        'mkdir -p', 'if [ "$1" = prime ]; then echo broken >&2; exit 3; fi\nmkdir -p', 1))
+    lane, home = _lane(tmp_path, "coder"), tmp_path / "home"
+    (lane / ".git" / "factory-brief").mkdir(parents=True)
+    briefing = lane / ".git" / "factory-brief" / "kindex.md"
+    briefing.write_text("an older briefing")
+    record = lane_kindex.prepare(lane, home, None, briefing)
+    assert record["briefing"] == {"path": None, "error": "broken"}
+    assert not briefing.exists()
+    # A relaunch keeps its store; with no briefing from its first launch it primes nothing.
+    calls = len(_calls(log))
+    assert lane_kindex.prepare(lane, home, None, briefing)["briefing"] is None
+    assert "prime" not in _calls(log)[calls:]

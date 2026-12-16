@@ -383,6 +383,12 @@ print(json.dumps(out))
                 "forbidden": "denied", "broker": "connected", "ip": "connected"}
 
 
-def test_seat_environment_does_not_inherit_workstation_certificate_paths():
-    assert seat_environment({"HOME": "/h", "NIX_SSL_CERT_FILE": "/bundle.crt",
-                             "FACTORY_PASS_CA_CERTS": "1"}) == {"HOME": "/h"}
+def test_operator_ca_override_does_not_cross_personal_fork_boundary() -> None:
+    environment = {"HOME": "/h", "NIX_SSL_CERT_FILE": "/bundle.crt",
+                   "FACTORY_PASS_CA_CERTS": "1", "SSH_AUTH_SOCK": "/agent"}
+    assert seat_environment(environment) == {"HOME": "/h"}
+
+
+def test_a_confined_lane_keeps_the_kindex_hook_silencer() -> None:
+    assert seat_environment({"HOME": "/h", "KINDEX_REVIEW_WORKER": "1"}) == {
+        "HOME": "/h", "KINDEX_REVIEW_WORKER": "1"}

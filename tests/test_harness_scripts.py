@@ -53,17 +53,27 @@ def run(
         # A test of it names a CODEX_HOME of its own. Short, so an interactive lane's socket fits.
         "CODEX_HOME": "/nonexistent/factory-codex",
     }
+    support = Path(os.environ.get("TMPDIR", "/tmp")) / (
+        f"factory-harness-test-{os.getpid()}-{threading.get_ident()}-"
+        f"{hashlib.sha256(str(cwd).encode()).hexdigest()[:12]}"
+    )
+    support.mkdir(exist_ok=True)
+    # The host's git config never reaches a fixture: with the real HOME and no GIT_CONFIG_*,
+    # a host commit.gpgsign made every fixture commit run the host's gpg (passphrase prompt).
+    # A scratch global config with a fixture identity stands in for ~/.gitconfig; a test of
+    # signing-host behaviour passes its own GIT_CONFIG_GLOBAL in env_extra.
+    git_config = support / "gitconfig"
+    git_config.write_text(
+        "[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n", encoding="utf-8"
+    )
+    env["GIT_CONFIG_GLOBAL"] = str(git_config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     if env_extra:
         env.update(env_extra)
     # Harness unit fixtures predate real Tessera envelopes and cannot call a live model. Route
     # those two external boundaries through a test-local evidence-producing shim; all state,
     # projection, resource, digest, and gate commands still reach the real CLI. Dedicated
     # runtime/integration tests exercise real checkpoint, runner, broker, and Seatbelt behavior.
-    support = Path(os.environ.get("TMPDIR", "/tmp")) / (
-        f"factory-harness-test-{os.getpid()}-{threading.get_ident()}-"
-        f"{hashlib.sha256(str(cwd).encode()).hexdigest()[:12]}"
-    )
-    support.mkdir(exist_ok=True)
     # A rejected-input fixture can become a valid startup after a behavior change.
     # Never let that accidentally reach native agents or the user's tmux server.
     blockers = support / "unmocked-native"
@@ -1946,6 +1956,7 @@ def test_tmux_codex_lane_owns_local_git_and_drops_legacy_sandbox_flag(
     else:
         assert "exec" in coder_call and "--oss" in coder_call
     assert "env -i" in coder_call
+    assert "KINDEX_REVIEW_WORKER=1" in coder_call  # the operator's Kindex hooks stay silent
     assert "--ignore-user-config" not in coder_call and "--ignore-rules" not in coder_call
     assert "--strict-config" not in coder_call and "--disable apps" not in coder_call
     assert "default_permissions" in coder_call and "factory-lane" in coder_call
@@ -2599,7 +2610,7 @@ def test_lane_bound_text_carries_no_parseable_question_marker() -> None:
     """
 
     dispatcher = load_dispatcher()
-    from harness.codex_lane_session import _FACTORY_QUESTION
+    from harness.lane_dialogue import _FACTORY_QUESTION
 
     for path in (
         HARNESS.parent / "prompts" / "engineer.md",
@@ -3800,12 +3811,16 @@ def test_receipt_test_count_hash_chain_stays_intact(tmp_path: Path) -> None:
 
 def _git_repo_with_base(tmp: Path) -> str:
     """Init a repo, commit a base, return its SHA. receipt.sh diffs against this."""
-    run(["git", "init", "-q"], tmp)
     (tmp / ".gitignore").write_text(".harness/\n.factory/\n")
     (tmp / "README").write_text("base\n")
-    run(["git", "add", "-A"], tmp)
-    run(["git", "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "base"], tmp)
-    return run(["git", "rev-parse", "HEAD"], tmp).stdout.strip()
+    for argv in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "base"]):
+        # A failed fixture commit must fail here, not later as an empty base SHA.
+        step = run(["git", *argv], tmp)
+        assert step.returncode == 0, f"git {argv}: {step.stderr}"
+    head = run(["git", "rev-parse", "HEAD"], tmp)
+    assert head.returncode == 0, head.stderr
+    return head.stdout.strip()
 
 
 def test_receipt_records_changed_paths_from_diff(tmp_path: Path) -> None:
@@ -7031,6 +7046,15 @@ def test_inject_oracle_leak_refusal_identical_without_override(tmp_path: Path) -
         ("Read .factory/spec/oracle-inputs/site-route.yaml before routing.", False),
         ("A8: `deno task test` runs the full suite; keep the task name.", False),
         ("Requirement R3.1 is violated: the export sends the body twice.", False),
+        # Test node ids stay blocked; ordinary SQL casts and code paths go through (prop-431).
+        ("pytest tests/test_x.py::test_y fails", True),
+        ("test_x.py::TestY::test_z is red", True),
+        ("spec/refund_spec.rb::refunds is red", True),
+        ("TestRefund::partial is red", True),
+        ("the organization lookup compares as `::uuid` (case-insensitive)", False),
+        ("casts with ::text and ::jsonb", False),
+        ("calls std::fs::read and Vec::with_capacity", False),
+        ("the Foo::Bar constant and a ::1 IPv6 bind", False),
     ],
 )
 def test_inject_oracle_leak_guard_matches_test_detail_not_words(
@@ -7711,6 +7735,8 @@ def test_a_lane_whose_window_is_gone_is_resumed_in_a_new_window_not_queued(
     assert tmux_log.exists(), probe.stderr
     calls = tmux_log.read_text()
     assert "new-window -t r1 -n coder" in calls and "codex resume" in calls
+    # A resumed lane keeps the operator's Kindex hooks silent, as its launch did.
+    assert "KINDEX_REVIEW_WORKER=1" in calls
     # Native recovery restores its existing watcher, including the retained
     # stall policy; it must not invent a cap, periodic review or wrap-up policy.
     assert "-n watch-coder" in calls
@@ -7808,3 +7834,15 @@ def _verified_boundary_register(root: Path) -> None:
                      "description": "the platform reads the level only from this field",
                      "sides": entries}],
     }))
+
+
+def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
+    """A blind refusal cost prop-431 three round trips. Falsifier: the match is not named."""
+    plain = Path(tempfile.mkdtemp(prefix="leak-"))
+    r = run(
+        ["bash", str(HARNESS / "inject.sh"), "testrun", "coder", "R4 fails: see test_refund_twice"],
+        tmp_path,
+        {"INJECT_VALIDATE_ONLY": "1", "HARNESS_RUN_ROOT": str(plain / "run")},
+    )
+    shutil.rmtree(plain)
+    assert r.returncode == 80 and "Matched: test_refund_twice\n" in r.stderr, r.stderr
